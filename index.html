@@ -1,0 +1,269 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Global Fashion — Collections, Stores &amp; Sales</title>
+  <meta name="description" content="Global Fashion: 17,940 styles, 35 stores in 7 countries. Shop women, men and kids collections.">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,400;0,500;0,600;1,400;1,500&family=Manrope:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="assets/styles.css">
+</head>
+<body>
+
+  <!-- Announcement bar: filled from the campaign calendar -->
+  <div class="announce" id="announce"></div>
+
+  <header class="site-header" id="top">
+    <div class="wrap header-inner">
+      <button class="icon-btn menu-btn" id="menuBtn" aria-label="Open menu">
+        <svg viewBox="0 0 24 24"><path d="M3 7h18M3 12h18M3 17h18"/></svg>
+      </button>
+      <nav class="main-nav" id="mainNav">
+        <a href="#shop" data-cat="Feminine">Women</a>
+        <a href="#shop" data-cat="Masculine">Men</a>
+        <a href="#shop" data-cat="Children">Kids</a>
+        <a href="#bestsellers">Bestsellers</a>
+        <a href="#sale">Sale Calendar</a>
+        <a href="#stores">Stores</a>
+      </nav>
+      <a href="#top" class="logo">GLOBAL<span>·</span>FASHION</a>
+      <div class="header-actions">
+        <label class="search">
+          <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-4-4"/></svg>
+          <input type="search" id="search" placeholder="Search styles" aria-label="Search styles">
+        </label>
+        <button class="icon-btn bag-btn" id="bagBtn" aria-label="Open shopping bag">
+          <svg viewBox="0 0 24 24"><path d="M5 8h14l-1 13H6L5 8Z"/><path d="M9 8V6a3 3 0 0 1 6 0v2"/></svg>
+          <span class="bag-count" id="bagCount">0</span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <!-- HERO -->
+    <section class="hero">
+      <div class="wrap hero-grid">
+        <div class="hero-copy">
+          <p class="eyebrow">Autumn / Winter Edit</p>
+          <h1>Dressed for<br><em>every city</em><br>we call home.</h1>
+          <p class="lede" id="heroLede">From New York to Shanghai, Lisboa to Berlin — the pieces our customers keep coming back for.</p>
+          <div class="hero-cta">
+            <a href="#shop" class="btn btn-dark">Shop the collection</a>
+            <a href="#bestsellers" class="btn btn-ghost">View bestsellers</a>
+          </div>
+        </div>
+        <div class="hero-art" id="heroArt" aria-hidden="true"></div>
+      </div>
+      <div class="wrap">
+        <ul class="kpis" id="kpis"></ul>
+      </div>
+    </section>
+
+    <!-- CATEGORY TILES -->
+    <section class="section">
+      <div class="wrap">
+        <div class="section-head">
+          <p class="eyebrow">Collections</p>
+          <h2>Shop by department</h2>
+        </div>
+        <div class="cat-tiles" id="catTiles"></div>
+      </div>
+    </section>
+
+    <!-- BESTSELLERS -->
+    <section class="section section-tint" id="bestsellers">
+      <div class="wrap">
+        <div class="section-head split">
+          <div>
+            <p class="eyebrow">Most loved</p>
+            <h2>Bestsellers</h2>
+          </div>
+          <div class="rail-controls">
+            <button class="icon-btn" data-rail="-1" aria-label="Scroll left"><svg viewBox="0 0 24 24"><path d="m15 5-7 7 7 7"/></svg></button>
+            <button class="icon-btn" data-rail="1" aria-label="Scroll right"><svg viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></svg></button>
+          </div>
+        </div>
+        <div class="rail" id="rail"></div>
+      </div>
+    </section>
+
+    <!-- SHOP -->
+    <section class="section" id="shop">
+      <div class="wrap">
+        <div class="section-head">
+          <p class="eyebrow">The collection</p>
+          <h2 id="shopTitle">All styles</h2>
+        </div>
+
+        <div class="filters">
+          <div class="chips" id="catChips"></div>
+          <div class="filter-row">
+            <select id="subSelect" aria-label="Sub-category"></select>
+            <select id="colorSelect" aria-label="Colour"></select>
+            <select id="sortSelect" aria-label="Sort by">
+              <option value="sold">Sort: Most popular</option>
+              <option value="priceAsc">Price: low to high</option>
+              <option value="priceDesc">Price: high to low</option>
+              <option value="ret">Fewest returns</option>
+            </select>
+          </div>
+        </div>
+        <p class="result-count" id="resultCount"></p>
+        <div class="grid" id="grid"></div>
+        <div class="center"><button class="btn btn-ghost" id="moreBtn">Load more</button></div>
+      </div>
+    </section>
+
+    <!-- EDITORIAL BANNER -->
+    <section class="editorial">
+      <div class="wrap editorial-inner">
+        <p class="eyebrow light">Our promise</p>
+        <blockquote id="keepQuote"></blockquote>
+      </div>
+    </section>
+
+    <!-- SALE CALENDAR -->
+    <section class="section" id="sale">
+      <div class="wrap">
+        <div class="section-head">
+          <p class="eyebrow">Mark your calendar</p>
+          <h2>The sale calendar</h2>
+          <p class="sub">Seven moments a year, every year. Here's when — and how much.</p>
+        </div>
+        <div class="calendar" id="calendar"></div>
+      </div>
+    </section>
+
+    <!-- INSIGHTS -->
+    <section class="section section-tint" id="insights">
+      <div class="wrap">
+        <div class="section-head">
+          <p class="eyebrow">Behind the seams</p>
+          <h2>The rhythm of the year</h2>
+          <p class="sub">Monthly net sales across all stores, in USD. December and every sale launch shows up loud and clear.</p>
+        </div>
+        <div class="insight-grid">
+          <figure class="chart-card">
+            <figcaption>
+              <span class="chart-title">Net sales per month</span>
+              <span class="chart-meta" id="chartMeta"></span>
+            </figcaption>
+            <div class="chart" id="monthChart"></div>
+            <div class="tooltip" id="tooltip" hidden></div>
+          </figure>
+          <div class="dept-card">
+            <span class="chart-title">Pieces sold by department</span>
+            <div id="deptBars"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- STORES -->
+    <section class="section" id="stores">
+      <div class="wrap">
+        <div class="section-head">
+          <p class="eyebrow">Visit us</p>
+          <h2>35 stores, 7 countries</h2>
+          <p class="sub">Dot size shows each store's net sales. Hover a dot or pick a country.</p>
+        </div>
+        <div class="map-card">
+          <div class="map" id="map"></div>
+        </div>
+        <div class="chips country-chips" id="countryChips"></div>
+        <div class="store-list" id="storeList"></div>
+      </div>
+    </section>
+
+    <!-- NEWSLETTER -->
+    <section class="newsletter">
+      <div class="wrap newsletter-inner">
+        <div>
+          <h2>First to know about the next sale.</h2>
+          <p>Join the list and we'll tell you before the doors open.</p>
+        </div>
+        <form id="newsForm" class="news-form">
+          <input type="email" required placeholder="Your email address" aria-label="Email address">
+          <button class="btn btn-light" type="submit">Subscribe</button>
+        </form>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="wrap footer-grid">
+      <div>
+        <a href="#top" class="logo">GLOBAL<span>·</span>FASHION</a>
+        <p class="muted">A university project built on the Global Fashion Retail dataset. Figures are net of returns and converted to USD.</p>
+      </div>
+      <div>
+        <h4>Shop</h4>
+        <a href="#shop" data-cat="Feminine">Women</a>
+        <a href="#shop" data-cat="Masculine">Men</a>
+        <a href="#shop" data-cat="Children">Kids</a>
+      </div>
+      <div>
+        <h4>Company</h4>
+        <a href="#stores">Stores</a>
+        <a href="#sale">Sale calendar</a>
+        <a href="#insights">Insights</a>
+      </div>
+      <div>
+        <h4>Countries</h4>
+        <p class="muted" id="footerCountries"></p>
+      </div>
+    </div>
+  </footer>
+
+  <!-- PRODUCT MODAL -->
+  <div class="overlay" id="overlay" hidden></div>
+  <dialog class="modal" id="modal" aria-label="Product details"></dialog>
+
+  <!-- BAG DRAWER -->
+  <aside class="drawer" id="drawer" aria-label="Shopping bag" hidden>
+    <div class="drawer-head">
+      <h3>Your bag</h3>
+      <button class="icon-btn" id="closeDrawer" aria-label="Close bag"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
+    </div>
+    <div class="drawer-body" id="bagItems"></div>
+    <div class="drawer-foot">
+      <div class="total-row"><span>Subtotal</span><strong id="bagTotal">$0.00</strong></div>
+      <button class="btn btn-dark full" id="checkoutBtn">Checkout</button>
+    </div>
+  </aside>
+
+  <div class="toast" id="toast" hidden></div>
+
+  <!-- shared SVG defs for garment shading -->
+  <svg width="0" height="0" style="position:absolute" aria-hidden="true">
+    <defs>
+      <linearGradient id="shade" x1="0" y1="0" x2="1" y2="1">
+        <stop offset="0" stop-color="#fff" stop-opacity=".22"/>
+        <stop offset=".45" stop-color="#fff" stop-opacity="0"/>
+        <stop offset="1" stop-color="#000" stop-opacity=".22"/>
+      </linearGradient>
+      <!-- floral lace for lingerie: dark threads on light fabric, light threads on dark fabric -->
+      <pattern id="laceD" width="10" height="10" patternUnits="userSpaceOnUse">
+        <g fill="none" stroke="#3a1f1f" stroke-opacity=".38" stroke-width=".6">
+          <circle cx="5" cy="3.3" r="1.5"/><circle cx="6.7" cy="5" r="1.5"/><circle cx="5" cy="6.7" r="1.5"/><circle cx="3.3" cy="5" r="1.5"/>
+          <path d="M0 0l2 2M10 0 8 2M0 10l2-2M10 10l-2-2"/>
+        </g>
+        <circle cx="5" cy="5" r=".7" fill="#3a1f1f" fill-opacity=".4"/>
+      </pattern>
+      <pattern id="laceL" width="10" height="10" patternUnits="userSpaceOnUse">
+        <g fill="none" stroke="#fff" stroke-opacity=".42" stroke-width=".6">
+          <circle cx="5" cy="3.3" r="1.5"/><circle cx="6.7" cy="5" r="1.5"/><circle cx="5" cy="6.7" r="1.5"/><circle cx="3.3" cy="5" r="1.5"/>
+          <path d="M0 0l2 2M10 0 8 2M0 10l2-2M10 10l-2-2"/>
+        </g>
+        <circle cx="5" cy="5" r=".7" fill="#fff" fill-opacity=".45"/>
+      </pattern>
+    </defs>
+  </svg>
+
+  <script src="assets/data.js"></script>
+  <script src="assets/app.js"></script>
+</body>
+</html>

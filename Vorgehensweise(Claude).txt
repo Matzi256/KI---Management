@@ -1,0 +1,71 @@
+For an online shop I'd combine several recommendation methods rather than rely on one. What we built so far showed why: Apriori and the profile classifier are each weak on this data, but other signals in it are much stronger.
+
+## What the data allows and what it doesn't
+
+| What I found | What it means |
+|---|---|
+| Only **20 %** of the 4.3 M receipts contain more than one product, and no product pair was bought together more than 6 times | Apriori on single products is too sparse to rely on |
+| **74 %** of the 1.28 M customers bought more than once (3.4 receipts each on average, Jan 2023 – Mar 2025) | **A customer's purchase history over time** is a much richer signal than single baskets |
+| Gender, age and country barely change what people buy (64 % female buyers in every category, even men's) | The profile only helps for new customers with no history; the data looks synthetic |
+| `discounts.csv` holds a campaign calendar per category and subcategory | Recommendations can follow active campaigns |
+| Unit price vs. `Production Cost`, plus a 5.3 % return rate | You can rank by margin and penalise products that often get returned |
+| Sizes and colours per sale | You can recommend in the size the customer already buys |
+| Only physical stores; no page views, clicks or carts | A real online shop needs event tracking. Clicks and "added to cart" would become the strongest signal |
+
+## How I'd build it: find candidates first, then rank them
+
+This is the usual approach in production recommender systems.
+
+**1. Find candidates from several sources**
+- **Association rules on subcategories** (Apriori, or FP-Growth, which is faster) for "frequently bought together", e.g. Jeans → Belts. Unlike our product-level version, this level has enough data.
+- **Item-to-item collaborative filtering** on the full purchase history per customer, not just one receipt: "customers who bought X also bought Y at some point". Options:
+  - similarity between products (Jaccard or cosine)
+  - matrix factorisation for implicit feedback (ALS, e.g. the `implicit` library)
+  - item2vec: word2vec run over purchase sequences
+- **Sequential models** for "what comes next": start with a simple Markov chain of subcategories; later neural models like SASRec or GRU4Rec. These suit follow-up emails.
+- **Content-based similarity** from category, subcategory, colour and embeddings of `Description EN`. This covers new products and the 2,615 products we found without any rule (the cold-start problem).
+- **Bestsellers per segment** (country, age group, gender) as the fallback for new visitors. This is essentially our Naive Bayes.
+
+**2. Rank the candidates with a model**
+- Use gradient boosting (LightGBM, ideally its ranking mode LambdaRank).
+- Features:
+  - the scores from step 1
+  - price and margin
+  - whether a discount is active
+  - season or month
+  - the product's return rate
+  - whether it comes in the customer's size
+  - how recently the customer bought
+- Label: whether the customer bought the candidate within the next 30 days. Build it with a time split: train on 2023–2024, test on 2025.
+
+**3. Business rules on top**
+- Recommend complements, not substitutes: a belt with jeans rather than a second pair of jeans.
+- Don't show products the customer already bought.
+- Only show products available in their size.
+- Leave out products that are returned a lot.
+- Make sure the list mixes categories.
+
+## Where it shows up in the shop
+
+| Place | Method |
+|---|---|
+| Product page: "frequently bought together" | Association rules and item-to-item filtering |
+| Cart: "complete the look", optionally as a bundle discount | Rules on subcategories plus margin |
+| Checkout: low-priced add-ons, e.g. up to the free-shipping threshold | Price filter on the candidates |
+| Email 2–4 weeks after a purchase | Sequential model |
+| Homepage for logged-in customers | Collaborative filtering and the ranking model |
+| Homepage for new visitors | Segment bestsellers and campaigns from `discounts.csv` |
+
+## How to measure it
+- **Before going live (offline):**
+  - Recall@k and NDCG@k on the 2025 test period
+  - coverage (how many products ever get recommended) and diversity
+  - always compared against a bestseller baseline, as we did: 0.155 % vs. 0.134 % top-10 hit rate
+- **After going live:**
+  - A/B test measuring attach rate, average order value, click-through rate and revenue per session
+  - also watch the return rate, because cross-selling that drives returns costs money
+
+## Next step with this data
+I'd start with **subcategory rules plus item-to-item filtering on customer histories, evaluated with a time split**. That would show quickly whether the history signal beats our current approaches. I can build that as a fourth mode in the window.
+
+I can also put this concept on a page you can share, e.g. for your course.

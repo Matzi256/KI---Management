@@ -1,0 +1,4 @@
+Add-Content .gitignore "Global Fashion/transactions.csv"
+Add-Content .gitignore "Global Fashion/customers.csv"
+Add-Content .gitignore "Global Fashion/kaeufe.pkl"
+Add-Content .gitignore "cross-selling-new.pbix"
