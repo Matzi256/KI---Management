@@ -1,8 +1,11 @@
 import os
 import tkinter as tk
 from tkinter import ttk
+import numpy as np
 import pandas as pd
 from apriori import lade_regeln
+from empfehlungen import FEATURES, Engine, lade_evaluation
+from shop_server import db, web_kaeufe
 from klassifikation import lade_modell, vorhersage, werte
 from kunden import lade_kaeufe, lade_kunden, kaeufer, historie
 
@@ -15,6 +18,7 @@ rules_by_product = {a: df for a, df in rules.groupby("A")}
 model = lade_modell()
 kaeufe = lade_kaeufe()
 kunden = lade_kunden()
+engine = Engine(kaeufe=kaeufe, kunden=kunden, datum=pd.Timestamp.today())  # dieselbe Engine wie im Web-Shop
 
 COLUMNS = ["Product ID", "Category", "Sub Category", "Description EN", "Color", "Sizes", "Production Cost"]
 WIDTHS  = [80, 90, 170, 320, 90, 110, 110]
@@ -22,8 +26,8 @@ ALLE = "Alle"
 TOP_N = 100
 
 root = tk.Tk()
-root.title("Global Fashion – Produkte")
-root.geometry("1250x800")
+root.title("Global Fashion – Produkte (interne Sicht)")
+root.geometry("1400x850")
 
 # Umschalter zwischen den Analysen
 mode_bar = ttk.Frame(root, padding=(8, 8, 8, 0))
@@ -31,9 +35,11 @@ mode_bar.pack(fill="x")
 ttk.Label(mode_bar, text="Analyse:").pack(side="left")
 mode_var = tk.StringVar(value="apriori")
 for value, text in [("apriori", "Apriori (Warenkorb)"), ("klassifikation", "Klassifikation (Kundenprofil)"),
-                    ("kombiniert", "Kombiniert (Warenkorb + Kundenprofil)")]:
+                    ("kombiniert", "Kombiniert (Warenkorb + Kundenprofil)"),
+                    ("engine_produkt", "Engine: Produktseite"), ("engine_kunde", "Engine: Kunde")]:
     ttk.Radiobutton(mode_bar, text=text, value=value, variable=mode_var,
                     style="Toolbutton").pack(side="left", padx=(4, 0))
+ttk.Button(mode_bar, text="Shop-Monitor", command=lambda: show_monitor()).pack(side="right")
 
 # Filterleiste
 bar = ttk.Frame(root, padding=8)
@@ -95,8 +101,8 @@ def make_table(parent, columns, widths, left_cols, height=8, expandable=False):
 
 
 # Aufklappbare Produktzeilen: Kinder = Kunden, die das Produkt gekauft haben
-def insert_product_row(table, product_id, values):
-    iid = table.insert("", "end", iid=f"p{product_id}", values=values)
+def insert_product_row(table, product_id, values, tags=()):
+    iid = table.insert("", "end", iid=f"p{product_id}", values=values, tags=tags)
     table.insert(iid, "end", iid=f"{iid}_laden", values=["…"])  # Platzhalter, damit das ▸ erscheint
 
 
@@ -135,7 +141,7 @@ def fill_customers(table, iid):
 
 def reset_customer_rows():
     """Nach Änderung des Kundenfilters: geöffnete Zeilen neu laden, andere zurücksetzen."""
-    for table in (rec_tree, cls_tree, combo_tree):
+    for table in (rec_tree, cls_tree, combo_tree, engine_tree):
         for iid in table.get_children():
             if table.item(iid, "open"):
                 fill_customers(table, iid)
@@ -164,12 +170,24 @@ def show_customer_history(customer_id):
     win.geometry("1000x450")
     history_windows[customer_id] = win
 
-    h = historie(kaeufe, customer_id).merge(products, on="Product ID", how="left")
-    sales = h[h["Transaction Type"] == "Sale"]
-    ttk.Label(win, padding=8,
-              text=f"{k['Name']} · {k['Gender']} · geb. {k['Date Of Birth']:%d.%m.%Y} · {k['Country']}  —  "
-                   f"{len(sales)} gekaufte Artikel, {sales['Product ID'].nunique()} verschiedene Produkte, "
-                   f"{(h['Transaction Type'] == 'Return').sum()} Rückgaben").pack(fill="x")
+    h = historie(kaeufe, customer_id)
+    # Bestellungen aus dem Web-Shop gehören zur Historie
+    with db() as con:
+        web = pd.read_sql("SELECT ts, product, size, qty, price FROM orders WHERE customer = ?", con,
+                          params=(customer_id,))
+    if len(web):
+        h = pd.concat([h, pd.DataFrame({"Date": pd.to_datetime(web["ts"]), "Transaction Type": "Web-Shop",
+                                        "Product ID": web["product"], "Size": web["size"], "Quantity": web["qty"],
+                                        "Line Total": web["price"] * web["qty"], "Currency Symbol": "$"})])
+    h = h.merge(products, on="Product ID", how="left")
+    sales = h[h["Transaction Type"] != "Return"]
+    head = ttk.Frame(win, padding=8)
+    head.pack(fill="x")
+    ttk.Label(head, text=f"{k['Name']} · {k['Gender']} · geb. {k['Date Of Birth']:%d.%m.%Y} · {k['Country']}  —  "
+                         f"{len(sales)} gekaufte Artikel ({len(web)} im Web-Shop), "
+                         f"{sales['Product ID'].nunique()} verschiedene Produkte, "
+                         f"{(h['Transaction Type'] == 'Return').sum()} Rückgaben").pack(side="left")
+    ttk.Button(head, text="Engine-Empfehlungen", command=lambda: show_engine_for(customer_id)).pack(side="right")
     table_frame = ttk.Frame(win, padding=(8, 0, 8, 8))
     table_frame.pack(fill="both", expand=True)
     table = make_table(table_frame,
@@ -221,7 +239,36 @@ combo_tree = make_table(combo_frame,
                          "Kombi-Wahrscheinlichkeit", "Gemeinsame Käufe"],
                         [110, 170, 400, 100, 90, 160, 120], ("Product ID", "Sub Category", "Description EN"),
                         expandable=True)
-MODE_FRAMES = {"apriori": rec_frame, "klassifikation": cls_frame, "kombiniert": combo_frame}
+# Engine: dieselbe Pipeline wie im Web-Shop, mit allen Kandidaten, Merkmalen und Geschäftsregeln
+engine_frame = ttk.LabelFrame(root, text="Engine", padding=8)
+engine_bar = ttk.Frame(engine_frame)
+engine_bar.pack(fill="x", pady=(0, 4))
+ttk.Label(engine_bar, text="Kundennummer:").pack(side="left")
+engine_customer = tk.StringVar()
+engine_entry = ttk.Entry(engine_bar, textvariable=engine_customer, width=12)
+engine_entry.pack(side="left", padx=(4, 6))
+engine_entry.bind("<Return>", lambda e: on_select())
+ttk.Button(engine_bar, text="Anzeigen", command=lambda: on_select()).pack(side="left")
+ttk.Button(engine_bar, text="Zufälliger Kunde", command=lambda: random_customer()).pack(side="left", padx=6)
+ttk.Button(engine_bar, text="Kaufhistorie", command=lambda: engine_customer_id() and
+           show_customer_history(engine_customer_id())).pack(side="left")
+engine_hint = ttk.Label(engine_bar, foreground="gray40")
+engine_hint.pack(side="left", padx=12)
+engine_info = ttk.Label(engine_frame, justify="left")
+engine_info.pack(fill="x", pady=(0, 6))
+engine_table_frame = ttk.Frame(engine_frame)
+engine_table_frame.pack(fill="both", expand=True)
+ENGINE_COLUMNS = ["Rang", "Product ID", "Sub Category", "Description EN", "Preis", "Quellen",
+                  "CF", "Sub-Regel", "Sequenz", "Profil", "Score", "Status"]
+engine_tree = make_table(engine_table_frame, ENGINE_COLUMNS,
+                         [45, 110, 150, 270, 65, 170, 50, 65, 60, 55, 70, 220],
+                         ("Product ID", "Sub Category", "Description EN", "Quellen", "Status"), height=9,
+                         expandable=True)
+engine_tree.tag_configure("empfohlen", foreground="#7a2430")
+engine_tree.tag_configure("gefiltert", foreground="gray55")
+MODE_FRAMES = {"apriori": rec_frame, "klassifikation": cls_frame, "kombiniert": combo_frame,
+               "engine_produkt": engine_frame, "engine_kunde": engine_frame}
+demo_customers = []
 
 tree = ttk.Treeview(frame, columns=COLUMNS, show="headings")
 scroll = ttk.Scrollbar(frame, orient="vertical", command=tree.yview)
@@ -345,15 +392,88 @@ def show_combined():
         insert_product_row(combo_tree, b, [b, sub, desc, f"{conf:.2%}", f"{lift:.2f}×", f"{kombi:.2%}", n])
 
 
+def engine_customer_id():
+    value = engine_customer.get().strip()
+    return int(value) if value.isdigit() and int(value) in kunden.index else None
+
+
+def random_customer():
+    if not demo_customers:  # aktive Kunden mit mehreren Käufen
+        counts = pd.Series(engine.h_cust).value_counts()
+        demo_customers.extend(counts[counts.between(8, 20)].index[:5000])
+    engine_customer.set(str(np.random.choice(demo_customers)))
+    on_select()
+
+
+def show_engine_for(customer_id):
+    engine_customer.set(str(customer_id))
+    mode_var.set("engine_kunde")
+    root.lift()
+
+
+def fill_engine_table(df):
+    engine_tree.delete(*engine_tree.get_children())
+    df = pd.concat([df[df["status"] == "empfohlen"].sort_values("rang"),
+                    df[df["status"] != "empfohlen"].sort_values("score", ascending=False)]).head(TOP_N + 50)
+    for pid, r in df.iterrows():
+        p = engine.produkte.loc[pid]
+        tag = "empfohlen" if r["status"] == "empfohlen" else "" if r["status"] == "Reserve" else "gefiltert"
+        insert_product_row(engine_tree, pid, [
+            r["rang"] or "", pid, p["sub"], p["name"], f"{p['price']:.2f}", r["quellen"],
+            f"{r['cf']:.2f}", f"{np.exp(r['subregel']):.3f}×", f"{r['sequenz']:.1%}", f"{r['profil']:+.2f}",
+            f"{r['score']:.5f}", r["status"]], tags=(tag,))
+
+
+def show_engine():
+    cid = engine_customer_id()
+    if engine_customer.get().strip() and cid is None:
+        engine_hint.config(text="Unbekannte Kundennummer")
+    extra = web_kaeufe(cid)
+    if mode_var.get() == "engine_produkt":
+        engine_hint.config(text="optional: eingeloggter Kunde (Größe, Profil, schon Gekauftes)")
+        product_id = selected_product()
+        if product_id is None:
+            engine_frame.config(text="Engine: Produktseite – Produkt anklicken")
+            return
+        df = engine.fuer_produkt(product_id, cid, n=6, extra=extra)
+        engine_frame.config(text=f"Engine: Produktseite zu {product_id} – {engine.produkte.at[product_id, 'name']}"
+                                 + (f", eingeloggt als Kunde {cid}" if cid else ", Gast"))
+        engine_info.config(text="Website: die ersten 2 Empfehlungen als Bundle „Frequently bought together“ (−10 % auf die "
+                                "Ergänzungen), die nächsten 4 als „Customers also bought“.  "
+                                "Substitute aus derselben Unterkategorie werden ausgefiltert.")
+    else:
+        engine_hint.config(text="")
+        if cid is None:
+            engine_frame.config(text="Engine: Kunde – Kundennummer eingeben oder zufälligen Kunden wählen")
+            engine_info.config(text="")
+            engine_tree.delete(*engine_tree.get_children())
+            return
+        df = engine.fuer_kunde(cid, 12, extra=extra)
+        ctx = engine.kontext(cid, extra=extra)
+        k = ctx["kunde"]
+        kategorie = {i: c for c, i in engine.cat_codes.items()}
+        mail = engine.follow_up_email(cid, extra=extra)
+        engine_frame.config(text=f"Engine: Kunde {cid} – {k['name']}  (Website: „Picked for you“ auf der Startseite)")
+        info = (f"{k['Gender']} · {k['alter']} J. ({k['Altersgruppe']}) · {k['Country']} · {len(ctx['gekauft'])} Produkte gekauft · "
+                f"letzter Kauf {ctx['tage_seit_kauf']} Tage vor dem Stichtag {engine.bis:%d.%m.%Y} · "
+                f"übliche Größen: {', '.join(f'{kategorie[c]} {s}' for c, s in sorted(ctx['sizes'].items())) or '–'}")
+        if mail:
+            info += (f"\nFollow-up-E-Mail (Sequenzmodell): {mail['tage_nach_kauf']} Tage nach dem letzten Kauf, "
+                     f"Themen: " + ", ".join(f"{s} ({p:.1%})" for s, p in mail["naechste_subs"])
+                     + f" → Produkte {', '.join(map(str, mail['produkte']))}")
+        engine_info.config(text=info)
+    fill_engine_table(df)
+
+
 def on_select(_=None):
     {"apriori": show_recommendations, "klassifikation": show_classification,
-     "kombiniert": show_combined}[mode_var.get()]()
+     "kombiniert": show_combined, "engine_produkt": show_engine, "engine_kunde": show_engine}[mode_var.get()]()
 
 
 def switch_mode(*_):
     for f in [profile_bar, *MODE_FRAMES.values()]:
         f.pack_forget()
-    if mode_var.get() != "apriori":
+    if mode_var.get() in ("klassifikation", "kombiniert"):
         profile_bar.pack(fill="x")
     selected_label.config(text="")
     MODE_FRAMES[mode_var.get()].pack(fill="both", padx=8, pady=(0, 8))
@@ -363,6 +483,101 @@ def switch_mode(*_):
 for col, width in zip(COLUMNS, WIDTHS):
     tree.heading(col, text=col, command=lambda c=col: sort_by(c))
     tree.column(col, width=width, anchor="e" if col in ("Product ID", "Production Cost") else "w")
+
+# Shop-Monitor: Offline-Evaluation, Ranking-Modell und A/B-Test aus dem Web-Shop
+monitor = {}
+
+
+def show_monitor():
+    if monitor.get("win") and monitor["win"].winfo_exists():
+        monitor["win"].lift()
+        return refresh_monitor()
+    win = monitor["win"] = tk.Toplevel(root)
+    win.title("Shop-Monitor – Global Fashion")
+    win.geometry("1250x820")
+
+    def box(parent, title, columns, widths, height, side=None):
+        f = ttk.LabelFrame(parent, text=title, padding=6)
+        f.pack(side=side or "top", fill="both", expand=True, padx=4, pady=4)
+        return f, make_table(f, columns, widths, (columns[0],), height=height)
+
+    ev = lade_evaluation()
+    row1 = ttk.Frame(win)
+    row1.pack(fill="both", expand=True, padx=4)
+    titel = "Offline-Evaluation – noch nicht gerechnet (python empfehlungen.py)"
+    if ev:
+        titel = (f"Offline-Evaluation: Training bis {ev['stichtag_training']}, Test ab {ev['stichtag_test']}, "
+                 f"Käufe der nächsten {ev['label_tage']} Tage, {ev['kunden']:,} Testkunden · "
+                 f"Kandidaten-Recall {ev['kandidaten_recall']:.1%}".replace(",", "."))
+    cols = list(ev["ergebnis"][0]) if ev else ["Strategie"]
+    _, t = box(row1, titel, cols, [260] + [105] * (len(cols) - 1), 5, side="left")
+    for r in (ev["ergebnis"] if ev else []):
+        t.insert("", "end", values=[r["Strategie"]] + [f"{v:.3%}" if v < 1 else f"{v:.2f}" for v in list(r.values())[1:]])
+    _, t = box(row1, "Ranking-Modell (logistische Regression)", ["Merkmal", "Gewicht"], [140, 80], 5, side="left")
+    if engine.ranker:
+        for f, w in sorted(zip(FEATURES, engine.ranker.g["w"]), key=lambda x: -abs(x[1])):
+            t.insert("", "end", values=[f, f"{w:+.3f}"])
+
+    bar = ttk.Frame(win, padding=(8, 4))
+    bar.pack(fill="x")
+    ttk.Button(bar, text="Aktualisieren", command=lambda: refresh_monitor()).pack(side="left")
+    monitor["stand"] = ttk.Label(bar, foreground="gray40")
+    monitor["stand"].pack(side="left", padx=10)
+    ttk.Label(bar, text="Variante A = Bestseller (Kontrolle), B = Engine · Website mit ?variant=A oder ?variant=B "
+                        "auf eine Gruppe festlegen", foreground="gray40").pack(side="right")
+
+    _, monitor["ab"] = box(win, "A/B-Test im Web-Shop",
+                           ["Variante", "Besucher", "Impressions", "Klicks", "CTR", "Adds aus Empf.", "Bestellungen",
+                            "Umsatz", "Ø Bestellwert", "Attach-Rate", "Umsatz/Besucher"],
+                           [180, 80, 90, 70, 70, 100, 100, 90, 100, 90, 110], 3)
+    row2 = ttk.Frame(win)
+    row2.pack(fill="both", expand=True, padx=4)
+    _, monitor["platz"] = box(row2, "Platzierungen", ["Platzierung", "Variante", "Impressions", "Klicks", "CTR", "Adds"],
+                              [140, 70, 90, 70, 70, 60], 9, side="left")
+    _, monitor["events"] = box(row2, "Letzte Ereignisse", ["Zeit", "Variante", "Typ", "Platzierung", "Produkt",
+                                                            "Wert", "Kunde"],
+                               [140, 60, 80, 90, 70, 70, 80], 9, side="left")
+    refresh_monitor()
+
+
+PLATZIERUNGEN = {"home": "Startseite", "bundle": "Bundle (Produkt)", "product": "Auch gekauft (Produkt)",
+                 "cart": "Complete the look", "addon": "Gratis-Versand-Add-on"}
+
+
+def refresh_monitor():
+    with db() as con:
+        ev = pd.read_sql("SELECT * FROM events", con)
+        orders = pd.read_sql("SELECT * FROM orders", con)
+    for t in ("ab", "platz", "events"):
+        monitor[t].delete(*monitor[t].get_children())
+    monitor["stand"].config(text=f"Stand {pd.Timestamp.now():%H:%M:%S} · {len(ev)} Ereignisse, "
+                                 f"{orders['order_id'].nunique()} Bestellungen")
+    rec = ev["placement"].notna()
+    attach = orders.groupby("order_id").agg(variant=("variant", "first"), rec=("placement", lambda x: x.notna().any()))
+    for v, name in [("A", "A – Bestseller"), ("B", "B – Engine")]:
+        e = ev[ev["variant"] == v]
+        imp = e.loc[e["type"] == "impression", "value"].sum()
+        klicks = (e["type"] == "click").sum()
+        o = e[e["type"] == "order"]
+        besucher = e["visitor"].nunique()
+        a = attach[attach["variant"] == v]["rec"]
+        monitor["ab"].insert("", "end", values=[
+            name, besucher, int(imp), klicks, f"{klicks / imp:.1%}" if imp else "–",
+            ((e["type"] == "add") & rec[e.index]).sum(), len(o), f"${o['value'].sum():,.2f}",
+            f"${o['value'].mean():,.2f}" if len(o) else "–", f"{a.mean():.0%}" if len(a) else "–",
+            f"${o['value'].sum() / besucher:,.2f}" if besucher else "–"])
+    p = ev[rec]
+    for (pl, v), g in p.groupby(["placement", "variant"]):
+        imp = g.loc[g["type"] == "impression", "value"].sum()
+        klicks = (g["type"] == "click").sum()
+        monitor["platz"].insert("", "end", values=[PLATZIERUNGEN.get(pl, pl), v, int(imp), klicks,
+                                                   f"{klicks / imp:.1%}" if imp else "–", (g["type"] == "add").sum()])
+    for r in ev.sort_values("id", ascending=False).head(60).itertuples():
+        monitor["events"].insert("", "end", values=[
+            r.ts.replace("T", " "), r.variant, r.type, PLATZIERUNGEN.get(r.placement, r.placement or ""),
+            "" if pd.isna(r.product) else int(r.product), "" if pd.isna(r.value) else round(r.value, 2),
+            "" if pd.isna(r.customer) else int(r.customer)])
+
 
 search_var.trace_add("write", refresh)
 cat_box.bind("<<ComboboxSelected>>", lambda e: (update_subcategories(), refresh()))

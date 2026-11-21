@@ -34,6 +34,10 @@
           <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-4-4"/></svg>
           <input type="search" id="search" placeholder="Search styles" aria-label="Search styles">
         </label>
+        <button class="account-btn" id="accountBtn" aria-label="Sign in">
+          <svg viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4 21c1.5-4 4.5-6 8-6s6.5 2 8 6"/></svg>
+          <span id="accountName">Sign in</span>
+        </button>
         <button class="icon-btn bag-btn" id="bagBtn" aria-label="Open shopping bag">
           <svg viewBox="0 0 24 24"><path d="M5 8h14l-1 13H6L5 8Z"/><path d="M9 8V6a3 3 0 0 1 6 0v2"/></svg>
           <span class="bag-count" id="bagCount">0</span>
@@ -59,6 +63,24 @@
       </div>
       <div class="wrap">
         <ul class="kpis" id="kpis"></ul>
+      </div>
+    </section>
+
+    <!-- PERSONAL RECOMMENDATIONS: filled by the shop server (logged-in customer or visitor country) -->
+    <section class="section section-tint" id="foryou" hidden>
+      <div class="wrap">
+        <div class="section-head split">
+          <div>
+            <p class="eyebrow">Just for you</p>
+            <h2 id="foryouTitle">Picked for you</h2>
+            <p class="sub" id="foryouSub"></p>
+          </div>
+          <div class="rail-controls">
+            <button class="icon-btn" data-rail="-1" data-target="#foryouRail" aria-label="Scroll left"><svg viewBox="0 0 24 24"><path d="m15 5-7 7 7 7"/></svg></button>
+            <button class="icon-btn" data-rail="1" data-target="#foryouRail" aria-label="Scroll right"><svg viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></svg></button>
+          </div>
+        </div>
+        <div class="rail" id="foryouRail"></div>
       </div>
     </section>
 
@@ -228,12 +250,19 @@
       <h3>Your bag</h3>
       <button class="icon-btn" id="closeDrawer" aria-label="Close bag"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
     </div>
-    <div class="drawer-body" id="bagItems"></div>
+    <div class="drawer-body">
+      <div id="bagItems"></div>
+      <div id="bagRecs"></div>
+    </div>
     <div class="drawer-foot">
+      <div class="ship-bar" id="shipBar" hidden></div>
       <div class="total-row"><span>Subtotal</span><strong id="bagTotal">$0.00</strong></div>
       <button class="btn btn-dark full" id="checkoutBtn">Checkout</button>
     </div>
   </aside>
+
+  <!-- ACCOUNT -->
+  <dialog class="modal account-modal" id="accountModal" aria-label="Your account"></dialog>
 
   <div class="toast" id="toast" hidden></div>
 

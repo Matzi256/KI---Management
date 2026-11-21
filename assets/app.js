@@ -244,6 +244,46 @@
     tick(); setInterval(tick, 30000);
   }
 
+  /* ---------- Shop server: session, A/B variant, tracking ---------- */
+  // Recommendations come from the shop server (python shop_server.py). Opened as a plain file,
+  // the shop still works and the recommendation areas simply stay hidden.
+  const ONLINE = location.protocol.startsWith("http");
+  const local = {
+    get(k, d) { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch { return d; } },
+    set(k, v) { try { v == null ? localStorage.removeItem(k) : localStorage.setItem(k, JSON.stringify(v)); } catch { /* storage unavailable */ } },
+  };
+  const session = {
+    visitor: local.get("gf-visitor", null),
+    customer: local.get("gf-customer", null), // signed-in customer {id, name, country}
+    country: local.get("gf-country", null),   // ship-to country of a guest
+  };
+  if (!session.visitor) { session.visitor = Math.random().toString(36).slice(2, 12); local.set("gf-visitor", session.visitor); }
+  const forced = new URLSearchParams(location.search).get("variant"); // ?variant=A|B pins the A/B group for demos
+  if (forced === "A" || forced === "B") local.set("gf-variant", forced);
+  session.variant = local.get("gf-variant", null);
+  const ident = () => ({ visitor: session.visitor, variant: session.variant, customer: session.customer?.id ?? null });
+
+  async function api(path, body) {
+    if (!ONLINE) return null;
+    try {
+      const qs = new URLSearchParams(Object.entries(ident()).filter(([, v]) => v != null));
+      const r = body
+        ? await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...ident(), ...body }) })
+        : await fetch(path + (path.includes("?") ? "&" : "?") + qs);
+      if (!r.ok) return null;
+      const data = await r.json();
+      if (data.catalog) addProducts(data.catalog);
+      return data;
+    } catch { return null; }
+  }
+  const track = (type, placement = null, product = null, value = null) => api("/api/event", { type, placement, product, value });
+  // Recommended styles can come from the full catalogue, not only the bestsellers in data.js
+  function addProducts(list) {
+    list.forEach(p => { if (!byId.has(p.id)) { p.name = tidy(p.name); p.de = tidy(p.de); byId.set(p.id, p); } });
+  }
+  const defaultSize = p => p.sizes[Math.floor(p.sizes.length / 2)];
+  const recsOf = ids => ids.map(id => byId.get(id)).filter(Boolean);
+
   /* ---------- Bag (localStorage, guarded) ---------- */
   const store = {
     get() { try { return JSON.parse(localStorage.getItem("gf-bag") || "[]"); } catch { return []; } },
@@ -251,14 +291,21 @@
   };
   let bag = store.get();
   const byId = new Map(GF.products.map(p => [p.id, p]));
-  bag = bag.filter(i => byId.has(i.id));
-  const unitPrice = p => +(p.price * (1 - saleFor(p))).toFixed(2);
+  const BUNDLE = 0.1; // add-ons bought as a "frequently bought together" bundle
+  const unitPrice = (p, item) => +(p.price * (1 - saleFor(p)) * (item?.bundle ? 1 - BUNDLE : 1)).toFixed(2);
 
-  function addToBag(p, size) {
-    const hit = bag.find(i => i.id === p.id && i.size === size);
-    hit ? hit.qty++ : bag.push({ id: p.id, size, qty: 1 });
+  function addToBag(p, size, placement = null, bundle = false, quiet = false) {
+    const hit = bag.find(i => i.id === p.id && i.size === size && !!i.bundle === bundle);
+    hit ? hit.qty++ : bag.push({ id: p.id, size, qty: 1, placement, bundle });
     store.set(bag); renderBag();
-    toast(`Added to bag — ${p.name} (${size})`);
+    track("add", placement, p.id, unitPrice(p, { bundle }));
+    if (!quiet) toast(`Added to bag — ${p.name} (${size})`);
+  }
+  async function restoreBag() {
+    const missing = [...new Set(bag.filter(i => !byId.has(i.id)).map(i => i.id))];
+    if (missing.length) await api("/api/products?ids=" + missing.join(","));
+    bag = bag.filter(i => byId.has(i.id));
+    store.set(bag); renderBag();
   }
   function renderBag() {
     $("#bagCount").textContent = bag.reduce((n, i) => n + i.qty, 0);
@@ -268,17 +315,47 @@
     } else {
       box.innerHTML = bag.map((i, idx) => {
         const p = byId.get(i.id);
+        if (!p) return ""; // style from the full catalogue, still loading from the shop server
         return `<div class="bag-item">
           <div class="img">${garmentSVG(p)}</div>
-          <div><div class="n">${esc(p.name)}</div><div class="s">${colorLabel(p)} · Size ${esc(i.size)}</div>
+          <div><div class="n">${esc(p.name)}</div><div class="s">${colorLabel(p)} · Size ${esc(i.size)}</div>${i.bundle ? `<div class="bundle">Bundle −${Math.round(BUNDLE * 100)}%</div>` : ""}
             <div class="qty"><button data-q="-1" data-i="${idx}" aria-label="Decrease">−</button><span>${i.qty}</span><button data-q="1" data-i="${idx}" aria-label="Increase">+</button></div><br>
             <button class="remove" data-rm="${idx}">Remove</button></div>
-          <div class="price">${fmtMoney(unitPrice(p) * i.qty)}</div>
+          <div class="price">${fmtMoney(unitPrice(p, i) * i.qty)}</div>
         </div>`;
       }).join("");
     }
-    $("#bagTotal").textContent = fmtMoney(bag.reduce((s, i) => s + unitPrice(byId.get(i.id)) * i.qty, 0));
+    $("#bagTotal").textContent = fmtMoney(bagTotal());
+    refreshCartRecs();
   }
+  const bagTotal = () => bag.reduce((s, i) => s + (byId.has(i.id) ? unitPrice(byId.get(i.id), i) * i.qty : 0), 0);
+
+  // Cart: "complete the look" and low-priced add-ons up to the free-shipping threshold
+  let cartT;
+  const refreshCartRecs = () => { clearTimeout(cartT); cartT = setTimeout(renderCartRecs, 200); };
+  async function renderCartRecs() {
+    const items = [...new Set(bag.map(i => i.id))];
+    const total = bagTotal();
+    const res = items.length ? await api("/api/cart", { items, total }) : null;
+    const bar = $("#shipBar"), box = $("#bagRecs");
+    if (!res) { bar.hidden = true; box.innerHTML = ""; return; }
+    bar.innerHTML = (res.missing > 0 ? `<span>You're <b>${fmtMoney(res.missing)}</b> away from free shipping</span>` : `<span><b>Free shipping</b> unlocked on this order</span>`)
+      + `<div class="ship-track"><div class="ship-fill" style="width:${Math.min(100, total / res.free_shipping * 100)}%"></div></div>`;
+    bar.hidden = false;
+    const row = (q, placement) => `<div class="rec-row" data-placement="${placement}">
+      <div class="img" data-open="${q.id}">${garmentSVG(q)}</div>
+      <div><div class="n" data-open="${q.id}">${esc(q.name)}</div>${priceHTML(q)}</div>
+      <button class="btn-mini" data-add="${q.id}">Add</button></div>`;
+    const look = recsOf(res.look), addons = recsOf(res.addons);
+    box.innerHTML = (look.length ? `<div class="bag-recs"><p class="eyebrow">Complete the look</p>${look.map(q => row(q, "cart")).join("")}</div>` : "")
+      + (addons.length ? `<div class="bag-recs"><p class="eyebrow">Add one for free shipping</p>${addons.map(q => row(q, "addon")).join("")}</div>` : "");
+    if (look.length) track("impression", "cart", null, look.length);
+    if (addons.length) track("impression", "addon", null, addons.length);
+  }
+  $("#bagRecs").addEventListener("click", e => {
+    const add = e.target.closest("[data-add]");
+    if (add) { const q = byId.get(+add.dataset.add); addToBag(q, defaultSize(q), add.closest("[data-placement]").dataset.placement); }
+  });
   $("#bagItems").addEventListener("click", e => {
     const q = e.target.closest("[data-q]"), rm = e.target.closest("[data-rm]");
     if (q) { const it = bag[+q.dataset.i]; it.qty += +q.dataset.q; if (it.qty < 1) bag.splice(+q.dataset.i, 1); }
@@ -291,7 +368,15 @@
   $("#bagBtn").onclick = openDrawer;
   $("#closeDrawer").onclick = closeDrawer;
   $("#overlay").onclick = closeDrawer;
-  $("#checkoutBtn").onclick = () => toast(bag.length ? "This is a demo store — no payment is taken." : "Your bag is empty.");
+  $("#checkoutBtn").onclick = async () => {
+    if (!bag.length) { toast("Your bag is empty."); return; }
+    const items = bag.map(i => ({ id: i.id, size: i.size, qty: i.qty, price: unitPrice(byId.get(i.id), i), placement: i.placement }));
+    const res = await api("/api/order", { items, total: bagTotal() });
+    if (!res) { toast("This is a demo store — no payment is taken."); return; }
+    bag = []; store.set(bag); renderBag(); closeDrawer();
+    toast(`Thank you! Order ${res.order_id} is confirmed — no payment is taken.`);
+    renderForYou(); // the order is now part of the customer's history
+  };
 
   let toastT;
   function toast(msg) {
@@ -305,35 +390,42 @@
     const pct = saleFor(p);
     return pct ? `<span class="price"><s>${fmtMoney(p.price)}</s><span class="now">${fmtMoney(unitPrice(p))}</span></span>` : `<span class="price">${fmtMoney(p.price)}</span>`;
   }
-  function cardHTML(p, showRank) {
+  function cardHTML(p, showRank, placement) {
     const pct = saleFor(p);
     const badges = [
-      showRank ? `<span class="badge rank">No. ${rankOf.get(p.id)}</span>` : "",
+      showRank && rankOf.has(p.id) ? `<span class="badge rank">No. ${rankOf.get(p.id)}</span>` : "",
       pct ? `<span class="badge sale">−${Math.round(pct * 100)}%</span>` : "",
       p.ret < 0.04 ? `<span class="badge">Kept by 96%+</span>` : "",
     ].join("");
-    return `<article class="card" data-id="${p.id}" tabindex="0">
+    return `<article class="card" data-id="${p.id}" tabindex="0"${placement ? ` data-placement="${placement}"` : ""}>
       <div class="img">${garmentSVG(p)}<div class="badges">${badges}</div>
-        <button class="quick" data-quick="${p.id}">Quick add · ${esc(p.sizes[Math.floor(p.sizes.length / 2)])}</button></div>
+        <button class="quick" data-quick="${p.id}">Quick add · ${esc(defaultSize(p))}</button></div>
       <div class="meta"><div><div class="name">${esc(p.name)}</div>
         <div class="sub-cat"><span class="swatch" style="background:${garmentColor(p)}"></span>${DEPT[p.cat]} · ${esc(p.sub)}</div></div>
         ${priceHTML(p)}</div>
     </article>`;
   }
   document.addEventListener("click", e => {
+    const placement = e.target.closest("[data-placement]")?.dataset.placement || null;
     const quick = e.target.closest("[data-quick]");
-    if (quick) { const p = byId.get(+quick.dataset.quick); addToBag(p, p.sizes[Math.floor(p.sizes.length / 2)]); return; }
-    const card = e.target.closest(".card");
-    if (card) openModal(byId.get(+card.dataset.id));
+    if (quick) { const p = byId.get(+quick.dataset.quick); addToBag(p, defaultSize(p), placement); return; }
+    const open = e.target.closest("[data-open]") || e.target.closest(".card");
+    if (!open) return;
+    const p = byId.get(+(open.dataset.open || open.dataset.id));
+    if (placement) track("click", placement, p.id);
+    openModal(p, placement);
   });
   document.addEventListener("keydown", e => {
-    if (e.key === "Enter" && e.target.classList?.contains("card")) openModal(byId.get(+e.target.dataset.id));
+    if (e.key === "Enter" && e.target.classList?.contains("card")) openModal(byId.get(+e.target.dataset.id), e.target.dataset.placement || null);
     if (e.key === "Escape") closeDrawer();
   });
 
-  function openModal(p) {
+  function openModal(p, placement = null) {
     const m = $("#modal");
+    if (m.open) m.close();
     let size = null;
+    m.dataset.id = p.id;
+    delete m.dataset.size;
     m.innerHTML = `<div class="modal-grid">
       <div class="img">${garmentSVG(p)}</div>
       <div class="modal-body">
@@ -346,22 +438,57 @@
         <div><div class="opt-label">Size</div><div class="sizes">${p.sizes.map(s => `<button class="size" data-size="${esc(s)}">${esc(s)}</button>`).join("")}</div></div>
         <button class="btn btn-dark full" id="addBtn">Select a size</button>
         <div class="facts">
-          <div><b>No. ${rankOf.get(p.id)}</b>bestseller rank</div>
+          <div><b>${rankOf.has(p.id) ? "No. " + rankOf.get(p.id) : "—"}</b>bestseller rank</div>
           <div><b>${fmtInt(p.sold)}</b>pieces sold</div>
           <div><b>${Math.round((1 - p.ret) * 100)}%</b>kept, not returned</div>
         </div>
         <p class="muted" style="margin:0;font-size:.8rem">Style no. ${p.id} · Free returns in any of our ${GF.kpi.stores} stores.</p>
-      </div></div>`;
+      </div></div>
+      <div class="modal-recs" id="modalRecs" hidden></div>`;
     const addBtn = $("#addBtn", m);
     $$(".size", m).forEach(b => b.onclick = () => {
       $$(".size", m).forEach(x => x.classList.remove("active"));
-      b.classList.add("active"); size = b.dataset.size;
+      b.classList.add("active"); size = m.dataset.size = b.dataset.size;
       addBtn.textContent = `Add to bag — ${fmtMoney(unitPrice(p))}`;
     });
-    addBtn.onclick = () => { if (!size) { toast("Please choose a size first."); return; } addToBag(p, size); m.close(); };
+    addBtn.onclick = () => { if (!size) { toast("Please choose a size first."); return; } addToBag(p, size, placement); m.close(); };
     $(".close-modal", m).onclick = () => m.close();
     m.onclick = e => { if (e.target === m) m.close(); };
     m.showModal();
+    renderModalRecs(p, m, placement);
+  }
+
+  // Product page: "frequently bought together" as a bundle, plus "customers also bought"
+  async function renderModalRecs(p, m, placement) {
+    const res = await api(`/api/product/${p.id}`);
+    if (!res || !m.open || +m.dataset.id !== p.id) return;
+    const box = $("#modalRecs", m);
+    const bundle = recsOf(res.bundle), also = recsOf(res.also);
+    let html = "";
+    if (bundle.length) {
+      const items = [p, ...bundle];
+      const full = items.reduce((s, q) => s + unitPrice(q), 0);
+      const total = unitPrice(p) + bundle.reduce((s, q) => s + unitPrice(q, { bundle: true }), 0);
+      html += `<div><h4>Frequently bought together</h4><div class="fbt">
+        <div class="fbt-items">${items.map((q, i) => `${i ? `<span class="fbt-plus">+</span>` : ""}
+          <div class="fbt-item${i ? "" : " anchor"}"${i ? ` data-open="${q.id}" data-placement="bundle"` : ""}>
+            <div class="img">${garmentSVG(q)}</div><div class="n">${esc(q.name)}</div>${priceHTML(q)}</div>`).join("")}</div>
+        <div class="fbt-sum"><span class="muted">Bundle price</span><span class="total">${fmtMoney(total)}</span>
+          <span class="save">You save ${fmtMoney(full - total)} · ${Math.round(res.bundle_discount * 100)}% off the add-ons</span>
+          <button class="btn btn-dark" id="bundleBtn">Add all ${items.length} to bag</button></div></div></div>`;
+    }
+    if (also.length) html += `<div><h4>Customers also bought</h4><div class="mini-grid">${also.map(q => cardHTML(q, false, "product")).join("")}</div></div>`;
+    box.innerHTML = html;
+    box.hidden = !html;
+    if (bundle.length) track("impression", "bundle", p.id, bundle.length);
+    if (also.length) track("impression", "product", p.id, also.length);
+    const btn = $("#bundleBtn", box);
+    if (btn) btn.onclick = () => {
+      addToBag(p, m.dataset.size || defaultSize(p), placement, false, true);
+      bundle.forEach(q => addToBag(q, defaultSize(q), "bundle", true, true));
+      toast(`Bundle added to your bag — ${bundle.length + 1} pieces`);
+      m.close();
+    };
   }
 
   /* ---------- Hero, KPIs, tiles ---------- */
@@ -400,8 +527,76 @@
   function renderRail() {
     const top = [...GF.products].sort((a, b) => b.sold - a.sold).slice(0, 12);
     $("#rail").innerHTML = top.map(p => cardHTML(p, true)).join("");
-    $$("[data-rail]").forEach(b => b.onclick = () => $("#rail").scrollBy({ left: +b.dataset.rail * $("#rail").clientWidth * .8, behavior: "smooth" }));
+    $$("[data-rail]").forEach(b => b.onclick = () => {
+      const rail = $(b.dataset.target || "#rail");
+      rail.scrollBy({ left: +b.dataset.rail * rail.clientWidth * .8, behavior: "smooth" });
+    });
   }
+
+  /* ---------- Personal recommendations and account ---------- */
+  async function renderForYou() {
+    const country = !session.customer && session.country ? `?country=${encodeURIComponent(session.country)}` : "";
+    const res = await api("/api/home" + country);
+    const sec = $("#foryou");
+    const list = res ? recsOf(res.products) : [];
+    if (!list.length) { sec.hidden = true; return; }
+    $("#foryouTitle").textContent = res.title;
+    $("#foryouSub").textContent = res.sub;
+    $("#foryouRail").innerHTML = list.map(p => cardHTML(p, false, "home")).join("");
+    sec.hidden = false;
+    track("impression", "home", null, list.length);
+  }
+
+  const COUNTRIES = [...new Set(GF.stores.map(s => s.country))];
+  const closeBtn = `<button class="icon-btn close-modal" aria-label="Close"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg></button>`;
+  function renderAccountBtn() {
+    $("#accountName").textContent = session.customer ? session.customer.name.split(" ")[0] : "Sign in";
+    $("#accountBtn").classList.toggle("in", !!session.customer);
+  }
+  function setCustomer(c) {
+    session.customer = c ? { id: c.id, name: c.name, country: c.country } : null;
+    local.set("gf-customer", session.customer);
+    renderAccountBtn(); renderForYou(); refreshCartRecs();
+    toast(c ? `Welcome back, ${c.name.split(" ")[0]}.` : "You're signed out.");
+  }
+  async function openAccount() {
+    const m = $("#accountModal");
+    if (session.customer) {
+      const c = (await api(`/api/customer/${session.customer.id}`)) || session.customer;
+      m.innerHTML = `<div class="account-body">${closeBtn}
+        <p class="eyebrow" style="margin:0">Your account</p><h3>${esc(c.name)}</h3>
+        <div class="profile-facts"><div><b>${esc(countryName(c.country))}</b>country</div><div><b>${c.age ?? "—"}</b>age</div><div><b>${c.orders ?? "—"}</b>styles bought</div></div>
+        <p class="muted" style="font-size:.8rem">Customer no. ${c.id} · Your picks are based on everything you've bought with us.</p>
+        <button class="btn btn-ghost" id="signOut">Sign out</button></div>`;
+      $("#signOut", m).onclick = () => { setCustomer(null); m.close(); };
+    } else {
+      const demo = (await api("/api/demo-customers")) || [];
+      m.innerHTML = `<div class="account-body">${closeBtn}
+        <p class="eyebrow" style="margin:0">Welcome back</p><h3>Sign in</h3>
+        <p>Enter your customer number to see picks based on your purchases.</p>
+        <form class="account-form" id="signInForm"><input inputmode="numeric" pattern="[0-9]+" required placeholder="Customer number" aria-label="Customer number"><button class="btn btn-dark" type="submit">Sign in</button></form>
+        ${demo.length ? `<div><div class="opt-label">Or try a demo customer</div><div class="demo-list">${demo.map(d => `<button class="demo" data-cid="${d.id}"><b>${esc(d.name)}</b><span>${esc(countryName(d.country))} · ${d.age} · ${d.orders} styles</span></button>`).join("")}</div></div>` : ""}
+        <div><div class="opt-label">Or shop as a guest from</div><select id="guestCountry"><option value="">Choose a country</option>${COUNTRIES.map(c => `<option value="${esc(c)}"${c === session.country ? " selected" : ""}>${esc(countryName(c))}</option>`).join("")}</select></div>
+      </div>`;
+      $("#signInForm", m).onsubmit = async e => {
+        e.preventDefault();
+        const c = await api(`/api/customer/${encodeURIComponent(e.target.querySelector("input").value.trim())}`);
+        if (!c) { toast(ONLINE ? "We couldn't find that customer number." : "Signing in needs the shop server."); return; }
+        setCustomer(c); m.close();
+      };
+      $$(".demo", m).forEach(b => b.onclick = () => { setCustomer(demo.find(d => d.id === +b.dataset.cid)); m.close(); });
+      $("#guestCountry", m).onchange = e => {
+        session.country = e.target.value || null;
+        local.set("gf-country", session.country);
+        renderForYou(); m.close();
+        if (session.country) toast(`Shopping from ${countryName(session.country)}.`);
+      };
+    }
+    $(".close-modal", m).onclick = () => m.close();
+    m.onclick = e => { if (e.target === m) m.close(); };
+    m.showModal();
+  }
+  $("#accountBtn").onclick = openAccount;
 
   /* ---------- Shop grid with filters ---------- */
   const state = { cat: "all", sub: "all", color: "all", sort: "sold", q: "", shown: 24 };
@@ -577,5 +772,6 @@
 
   renderAnnounce(); renderHero(); renderTiles(); renderRail();
   renderChips(); renderGrid(); renderCalendar(); renderChart(); renderStores(); renderBag();
+  renderAccountBtn(); renderForYou(); restoreBag();
   setupReveal();
 })();

@@ -1,0 +1,56 @@
+I've built the shop as described in the file. The website is the customer view in its existing style and colours, and the Python app is the internal view. Both use the same recommendation engine.
+
+I tested the website by clicking through it automatically in headless Chrome: sign-in, product popup, bundle, bag, checkout, and opening it as a plain file. I tested the internal app with an automated run. I didn't use either by hand.
+
+**To start it:**
+1. `python shop_server.py`, then open **http://localhost:8000**. The website needs this server for recommendations and sign-in. Opened as a plain file it still works, just without those parts.
+2. `python produkte_ui.py` for the internal view.
+
+## What's built
+
+**[empfehlungen.py](empfehlungen.py), the engine, following the file step by step:**
+1. **Finding candidates**:
+   - subcategory association rules
+   - item-to-item collaborative filtering on full customer histories
+   - a Markov chain of subcategories (what gets bought next)
+   - similarity of product descriptions
+   - segment bestsellers via the Naive Bayes classifier
+   - current sale campaigns
+2. **Ranking** with a model trained on 2024 purchases. It's a logistic regression in numpy, because neither scikit-learn nor LightGBM is installed.
+3. **Business rules**:
+   - recommend complements, not products from the same subcategory
+   - nothing the customer already bought
+   - only products available in their usual size
+   - no products with high return rates
+   - at most 2 per subcategory
+4. **Evaluation** with a time split: trained on purchases up to Nov 2024, tested on Feb 2025.
+
+**[shop_server.py](shop_server.py), the server:**
+- It delivers the website and answers its recommendation requests.
+- It runs an **A/B test**: group A sees bestsellers, group B sees the engine. You can pin the group with `?variant=A` or `?variant=B`.
+- It logs impressions, clicks, add-to-bag and orders in `shop.db`. Orders from signed-in customers become part of their purchase history.
+
+**Website** ([index.html](index.html), [assets/app.js](assets/app.js), [assets/styles.css](assets/styles.css)):
+- **Sign in** with a customer number or one of 6 demo customers, or shop as a guest from a chosen country.
+- **"Picked for you"** on the homepage, or "Popular near you" for guests.
+- **Product popup**: "Frequently bought together" as a bundle with 10 % off the add-ons, plus "Customers also bought".
+- **Bag**: "Complete the look", and cheap add-ons that close the gap to free shipping from $75.
+- The 1,040 products the website already had stay as they are. Recommended products can now come from all 17,940.
+
+**Python app** ([produkte_ui.py](produkte_ui.py)):
+- New modes **Engine: Produktseite** and **Engine: Kunde**. They show every candidate with its sources, features, score and the rule that filtered it out, plus a preview of the follow-up email.
+- A **Shop-Monitor** button opens the offline evaluation, the model weights, live A/B numbers from the website (CTR, attach rate, order value) and the latest events.
+- Each customer's history window now includes their website orders.
+
+## Results (5,000 test customers)
+
+| | Hit rate@10 | NDCG@10 | Coverage |
+|---|---|---|---|
+| Bestsellers (baseline) | 0.48 % | 0.0014 | 0.07 % |
+| Engine | 0.66 % | 0.0020 | 13 % |
+
+The engine beats the baseline and recommends a far wider range of products, but at a low level. The ranking model learned mostly "popular products" and "few returns". The subcategory rules are almost flat (highest lift 1.04), which again confirms that the data is synthetic.
+
+**Good to know:**
+- The first `python empfehlungen.py` run takes about 2 minutes. It trains the model, evaluates it and saves the results in `Global Fashion/engine/`. After that, everything starts in a few seconds.
+- I haven't committed anything. `__pycache__/` is tracked in git and probably belongs in `.gitignore`.
