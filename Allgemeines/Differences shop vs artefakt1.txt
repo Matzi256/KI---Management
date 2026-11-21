@@ -1,0 +1,48 @@
+Yes, there are differences, and two of them are the mandatory restrictions from the assignment (Aufgabenstellung, page 2 of the project plan). I only read and compared; nothing was edited.
+
+## What already matches
+
+- **Architecture:** Python, a localhost web server, a database (SQLite), and an HTML/JavaScript shop mock-up.
+- **Two views:** customers see the website; the company sees an internal view (the Python app).
+- **Placements:** recommendations on the product page and in the bag, as in chapter 2.
+- **Pipeline:** the system first collects candidates from several sources, then scores them, then filters.
+- **Methods:** Apriori rules on subcategory level (e.g. "Jeans → Belt") and item-to-item collaborative filtering (canvas field 7).
+- **Filters:** already bought items and unavailable sizes are removed.
+- **Evaluation:** the time split trains on older purchases and tests on newer ones. Hit rate, coverage and a bestseller baseline are measured.
+- **No deep learning,** as decided in chapter 3.
+
+## Differences, most important first
+
+| # | The documents say | Our shop does |
+|---|---|---|
+| 1 | **Profit is mandatory.** Score = Confidence × Deckungsbeitrag × (1 − return probability). A λ setting weights relevance against profitability. Baskets with heavily discounted items push high-margin products. | The score is a **purchase probability** only. Margin is one of 13 inputs, and the model gives it almost no weight. There is no expected-Deckungsbeitrag score, no λ and no rule for discounted baskets. |
+| 2 | **Mandatory:** recommend only products that are **in stock** and arrive in the **same delivery window**. | Neither exists. The dataset has no stock or delivery-window data, so it would have to be simulated. Only size availability is checked. |
+| 3 | Logistic regression estimates the **return probability** per item or subcategory, with class weighting and calibration. | Logistic regression ranks by purchase probability. Returns are only an input plus a hard cut-off (the worst 5 % of products are excluded). |
+| 4 | Customer segments come from **k-Prototypes** clustering on age, country, gender, **job**, category mix and price level. They are used only if **Cramér's V** shows the segments really differ. | Naive Bayes on gender, age and country, used every time. Job isn't used, and segments aren't tested for significance. The plan explicitly rejects recommending by age and gender alone. |
+| 5 | Rule: customers who bought children's items get children's clothing as candidates. | Missing. |
+| 6 | Output: **top 5 per basket**, each with a reason ("often bought together with …"), relevance score and a Deckungsbeitrag class. Customers may see a note that the recommendation is AI-based. | The bag shows 3 "complete the look" items plus 3 add-ons, and the product page shows 2 bundle items plus 4 others. There are no reasons, no Deckungsbeitrag class and no AI note on the website. The internal view shows sources and score, but no Deckungsbeitrag. |
+| 7 | Internal view: **baseline vs. AI side by side** for the same basket. Category Management sets **λ** and maintains **block and push lists**. A trade-off curve shows expected Deckungsbeitrag against hit rate. | Only an A/B split (`?variant=A` or `B`) and the Shop-Monitor. There is no side-by-side comparison, no λ, no block or push lists and no trade-off curve. |
+| 8 | KPIs: Hit Rate@5 and Precision@5, expected Deckungsbeitrag per basket or per 1,000 recommendations, uplift in %, rule-violation share = 0 %. Baselines are bestsellers **and Apriori**. | Measured at 10 items, with Recall and NDCG. There is no Deckungsbeitrag KPI and no Apriori baseline (only bestsellers, Naive Bayes segments and item-CF). |
+| 9 | Pre-test result: 0.155 % vs. 0.134 % baseline. | 0.66 % vs. 0.48 %, but with a different setup (top 10, 30-day window), so the numbers aren't comparable. |
+| 10 | Governance: switch back to the baseline when something looks wrong (only conceptual in the plan). | Not built. |
+| 11 | Data protection: tracking needs consent (§ 25 TDDDG), and people must be informed about profiling. | The website logs clicks and orders without a consent banner or privacy notice. |
+
+## What the shop has that the documents don't mention
+
+- Markov-chain "bought next" candidates and similarity of product descriptions.
+- Sale campaigns, the free-shipping add-ons and the 10 % bundle discount.
+- The personalised "Picked for you" homepage rail, the follow-up email preview and the diversity rule (at most 2 per subcategory).
+
+None of this is wrong, but it goes beyond what the documents describe. It either needs to be documented or switched off.
+
+## Contradictions inside the documents themselves
+
+- **Deep learning:** canvas field 7 says "Methodik überwiegend DeepLearning", while the project plan rejects deep learning.
+- **Personal data:** canvas field 10 says "keine Personenprofile", while the plan uses purchase history and job.
+- **Test split:** the canvas says leave-one-out with a 20:80 split; the plan says a time split.
+- **Baseline:** the canvas says top sellers of the last 30 days; chapter 2 of the plan says bestsellers per customer group.
+- **Scope:** the canvas says the MVP covers one category; the shop and plan cover the whole range.
+
+You'll need to settle these whichever way the shop goes.
+
+**Bottom line:** the shop fits the plan's structure and technology, but it optimises **relevance**, not **profit**, and it ignores **stock and delivery window**. Those are the two mandatory restrictions, so I'd fix #1, #2 and #6–#8 first. If you want, I can bring the shop in line with the documents: simulated stock and delivery windows, a score from Deckungsbeitrag × relevance × (1 − return probability) with a λ slider, and a baseline-vs-AI comparison with block lists in the Python app.

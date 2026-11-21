@@ -1,0 +1,68 @@
+The internal view is a single window (window title "Global Fashion – Produkte (interne Sicht)") plus two pop-up windows. It is **read-only**: you can look and analyse, but nothing you do there changes what the website shows.
+
+## Top of the main window (always visible)
+
+- **Mode switch** (`Analyse:`) with five modes, plus the **Shop-Monitor** button on the right.
+- **Product list** of all 17,940 products.
+  - Columns: ID, category, subcategory, English description, colour, sizes and production cost.
+  - You can search by text or ID, filter by category and subcategory, and sort by clicking a column header.
+  - Clicking a product fills the analysis table below it.
+- **Customer filter** for gender, age group and country. It only narrows the buyer lists described next.
+
+**Available in every result table:**
+- Each recommended product can be expanded (▸) to list everyone who bought it: name, gender, age, country, how often they bought it and when they last did.
+- Clicking a buyer opens their **purchase history**.
+
+## The five modes
+
+| Mode | What you see |
+|---|---|
+| **Apriori (Warenkorb)** | Products often bought together with the selected product, with confidence, lift and the number of shared purchases. |
+| **Klassifikation (Kundenprofil)** | You pick a gender, age group and country. You get the 100 most likely products for that profile (Naive Bayes), with probability and "vs. average". It also shows where the selected product ranks. |
+| **Kombiniert** | The Apriori candidates of the selected product, re-weighted by the chosen customer profile (confidence × profile lift). |
+| **Engine: Produktseite** | Exactly what the website's product popup shows for this product: rows 1–2 are the bundle, rows 3–6 are "Customers also bought". You can enter a customer number to see the signed-in version instead of the guest version. |
+| **Engine: Kunde** | Enter a customer number or click **Zufälliger Kunde** to see what the website's "Picked for you" rail shows that customer (12 items). |
+
+**What both Engine modes show:**
+- **The full engine table:** every candidate, not just the winners. Each row shows:
+  - rank and price
+  - the sources that suggested it (CF, subcategory rule, sequence, content, segment, bestseller, campaign)
+  - the individual signals (CF, subcategory-rule lift, sequence probability, profile)
+  - the final **score**
+  - a **status**
+- **Status values:**
+  - *empfohlen*: recommended, shown in red
+  - *Reserve*: next in line
+  - filtered out, shown in grey, with the reason: already bought or in the bag, substitute from the same subcategory, size not available, high return rate, or too many from one subcategory
+- **Customer facts** (Engine: Kunde only): gender, age, country, number of products bought, days since the last purchase and usual sizes per category.
+- **A follow-up email preview** (Engine: Kunde only): when it would be sent, which subcategories are likely next and which products it would contain.
+
+## Purchase-history window
+
+- Opens from a buyer row, or with the **Kaufhistorie** button in the Engine modes.
+- **Header:** name, gender, date of birth and country, plus totals for items bought, web-shop orders and returns.
+- **Every transaction:** date and type (store sale, return or **Web-Shop**), product, size, quantity and amount.
+- Orders placed on the website by a signed-in customer show up here immediately.
+- The **Engine-Empfehlungen** button jumps to "Engine: Kunde" for this person.
+
+## Shop-Monitor window
+
+- **Offline evaluation:** Bestseller vs. Naive Bayes segment vs. item-CF vs. engine, with hit rate, recall, NDCG, coverage and diversity at 10 items. It also shows the training and test cutoff dates and candidate recall.
+- **Ranking model:** the logistic-regression weight of each of the 13 features.
+- **A/B test from the live website:**
+  - A (bestsellers) vs. B (engine)
+  - visitors, impressions, clicks, CTR, adds from recommendations, orders, revenue, average order value, attach rate and revenue per visitor
+- **Per placement:** homepage, bundle, "also bought", "complete the look" and free-shipping add-on, each with impressions, clicks, CTR and adds.
+- **The last 60 events** (time, variant, type, placement, product, value, customer). **Aktualisieren** reloads everything.
+
+## What you can't see or do
+
+These are the gaps from my comparison with the documents:
+- **No profit view:** you can't see a Deckungsbeitrag or its class per recommendation, and there is no expected-Deckungsbeitrag KPI.
+- **No controls for Category Management:** there is no λ slider and no block or push lists, so nothing in the app can steer the website.
+- **No side-by-side comparison:** you can't build a basket and compare baseline and AI recommendations for it directly. The only comparison is the A/B split via the website.
+- **No stock or delivery-window information.**
+- **No text reasons** such as "often bought together with …"; only source names and numbers.
+- **The Engine modes have no bag-level view.** "Complete the look" and the free-shipping add-ons are only visible on the website.
+
+One small detail: the product list labels production cost with "€", but the data is in USD.
