@@ -261,14 +261,21 @@
   const forced = new URLSearchParams(location.search).get("variant"); // ?variant=A|B pins the A/B group for demos
   if (forced === "A" || forced === "B") local.set("gf-variant", forced);
   session.variant = local.get("gf-variant", null);
-  const ident = () => ({ visitor: session.visitor, variant: session.variant, customer: session.customer?.id ?? null });
+  session.consent = local.get("gf-consent", null);   // "yes" | "no" | null = not asked yet (§ 25 TDDDG)
+  session.personal = local.get("gf-personal", true); // false = objected to personalisation (Art. 21 GDPR)
+  // Without personalisation the customer number is only sent with an order, never for recommendations
+  const ident = (withCustomer = false) => ({
+    visitor: session.visitor, variant: session.variant, consent: session.consent === "yes",
+    customer: withCustomer || session.personal ? session.customer?.id ?? null : null,
+  });
 
   async function api(path, body) {
     if (!ONLINE) return null;
     try {
-      const qs = new URLSearchParams(Object.entries(ident()).filter(([, v]) => v != null));
+      const id = ident(path === "/api/order");
+      const qs = new URLSearchParams(Object.entries(id).filter(([, v]) => v != null));
       const r = body
-        ? await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...ident(), ...body }) })
+        ? await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...id, ...body }) })
         : await fetch(path + (path.includes("?") ? "&" : "?") + qs);
       if (!r.ok) return null;
       const data = await r.json();
@@ -276,7 +283,14 @@
       return data;
     } catch { return null; }
   }
-  const track = (type, placement = null, product = null, value = null) => api("/api/event", { type, placement, product, value });
+  // Tracking only with consent
+  const track = (type, placement = null, product = null, value = null) =>
+    session.consent === "yes" ? api("/api/event", { type, placement, product, value }) : null;
+  // AI recommendations are labelled as such; customers see a reason but no economic details
+  const AI_INFO = "Selected automatically by an AI system from purchase patterns and the items you're looking at.";
+  const aiTag = res => res?.ai ? ` <span class="ai-tag" title="${AI_INFO}">AI pick</span>` : "";
+  const reasonOf = (res, q) => res?.reasons?.[q.id] || "";
+  const whyHTML = reason => reason ? `<div class="why">${esc(reason)}</div>` : "";
   // Recommended styles can come from the full catalogue, not only the bestsellers in data.js
   function addProducts(list) {
     list.forEach(p => { if (!byId.has(p.id)) { p.name = tidy(p.name); p.de = tidy(p.de); byId.set(p.id, p); } });
@@ -291,20 +305,19 @@
   };
   let bag = store.get();
   const byId = new Map(GF.products.map(p => [p.id, p]));
-  const BUNDLE = 0.1; // add-ons bought as a "frequently bought together" bundle
-  const unitPrice = (p, item) => +(p.price * (1 - saleFor(p)) * (item?.bundle ? 1 - BUNDLE : 1)).toFixed(2);
+  const unitPrice = p => +(p.price * (1 - saleFor(p))).toFixed(2);
 
-  function addToBag(p, size, placement = null, bundle = false, quiet = false) {
-    const hit = bag.find(i => i.id === p.id && i.size === size && !!i.bundle === bundle);
-    hit ? hit.qty++ : bag.push({ id: p.id, size, qty: 1, placement, bundle });
+  function addToBag(p, size, placement = null, quiet = false) {
+    const hit = bag.find(i => i.id === p.id && i.size === size);
+    hit ? hit.qty++ : bag.push({ id: p.id, size, qty: 1, placement });
     store.set(bag); renderBag();
-    track("add", placement, p.id, unitPrice(p, { bundle }));
+    track("add", placement, p.id, unitPrice(p));
     if (!quiet) toast(`Added to bag — ${p.name} (${size})`);
   }
   async function restoreBag() {
     const missing = [...new Set(bag.filter(i => !byId.has(i.id)).map(i => i.id))];
     if (missing.length) await api("/api/products?ids=" + missing.join(","));
-    bag = bag.filter(i => byId.has(i.id));
+    bag = bag.filter(i => byId.has(i.id)).map(({ bundle, ...i }) => i); // bags saved before bundles had no discount
     store.set(bag); renderBag();
   }
   function renderBag() {
@@ -318,19 +331,19 @@
         if (!p) return ""; // style from the full catalogue, still loading from the shop server
         return `<div class="bag-item">
           <div class="img">${garmentSVG(p)}</div>
-          <div><div class="n">${esc(p.name)}</div><div class="s">${colorLabel(p)} · Size ${esc(i.size)}</div>${i.bundle ? `<div class="bundle">Bundle −${Math.round(BUNDLE * 100)}%</div>` : ""}
+          <div><div class="n">${esc(p.name)}</div><div class="s">${colorLabel(p)} · Size ${esc(i.size)}</div>
             <div class="qty"><button data-q="-1" data-i="${idx}" aria-label="Decrease">−</button><span>${i.qty}</span><button data-q="1" data-i="${idx}" aria-label="Increase">+</button></div><br>
             <button class="remove" data-rm="${idx}">Remove</button></div>
-          <div class="price">${fmtMoney(unitPrice(p, i) * i.qty)}</div>
+          <div class="price">${fmtMoney(unitPrice(p) * i.qty)}</div>
         </div>`;
       }).join("");
     }
     $("#bagTotal").textContent = fmtMoney(bagTotal());
     refreshCartRecs();
   }
-  const bagTotal = () => bag.reduce((s, i) => s + (byId.has(i.id) ? unitPrice(byId.get(i.id), i) * i.qty : 0), 0);
+  const bagTotal = () => bag.reduce((s, i) => s + (byId.has(i.id) ? unitPrice(byId.get(i.id)) * i.qty : 0), 0);
 
-  // Cart: "complete the look" and low-priced add-ons up to the free-shipping threshold
+  // Bag: the top 5 recommendations for exactly this bag, each with a short reason
   let cartT;
   const refreshCartRecs = () => { clearTimeout(cartT); cartT = setTimeout(renderCartRecs, 200); };
   async function renderCartRecs() {
@@ -344,13 +357,11 @@
     bar.hidden = false;
     const row = (q, placement) => `<div class="rec-row" data-placement="${placement}">
       <div class="img" data-open="${q.id}">${garmentSVG(q)}</div>
-      <div><div class="n" data-open="${q.id}">${esc(q.name)}</div>${priceHTML(q)}</div>
+      <div><div class="n" data-open="${q.id}">${esc(q.name)}</div>${whyHTML(reasonOf(res, q))}${priceHTML(q)}</div>
       <button class="btn-mini" data-add="${q.id}">Add</button></div>`;
-    const look = recsOf(res.look), addons = recsOf(res.addons);
-    box.innerHTML = (look.length ? `<div class="bag-recs"><p class="eyebrow">Complete the look</p>${look.map(q => row(q, "cart")).join("")}</div>` : "")
-      + (addons.length ? `<div class="bag-recs"><p class="eyebrow">Add one for free shipping</p>${addons.map(q => row(q, "addon")).join("")}</div>` : "");
+    const look = recsOf(res.look);
+    box.innerHTML = look.length ? `<div class="bag-recs"><p class="eyebrow">Complete the look${aiTag(res)}</p>${look.map(q => row(q, "cart")).join("")}</div>` : "";
     if (look.length) track("impression", "cart", null, look.length);
-    if (addons.length) track("impression", "addon", null, addons.length);
   }
   $("#bagRecs").addEventListener("click", e => {
     const add = e.target.closest("[data-add]");
@@ -370,7 +381,7 @@
   $("#overlay").onclick = closeDrawer;
   $("#checkoutBtn").onclick = async () => {
     if (!bag.length) { toast("Your bag is empty."); return; }
-    const items = bag.map(i => ({ id: i.id, size: i.size, qty: i.qty, price: unitPrice(byId.get(i.id), i), placement: i.placement }));
+    const items = bag.map(i => ({ id: i.id, size: i.size, qty: i.qty, price: unitPrice(byId.get(i.id)), placement: i.placement }));
     const res = await api("/api/order", { items, total: bagTotal() });
     if (!res) { toast("This is a demo store — no payment is taken."); return; }
     bag = []; store.set(bag); renderBag(); closeDrawer();
@@ -390,7 +401,7 @@
     const pct = saleFor(p);
     return pct ? `<span class="price"><s>${fmtMoney(p.price)}</s><span class="now">${fmtMoney(unitPrice(p))}</span></span>` : `<span class="price">${fmtMoney(p.price)}</span>`;
   }
-  function cardHTML(p, showRank, placement) {
+  function cardHTML(p, showRank, placement, reason = "") {
     const pct = saleFor(p);
     const badges = [
       showRank && rankOf.has(p.id) ? `<span class="badge rank">No. ${rankOf.get(p.id)}</span>` : "",
@@ -401,7 +412,7 @@
       <div class="img">${garmentSVG(p)}<div class="badges">${badges}</div>
         <button class="quick" data-quick="${p.id}">Quick add · ${esc(defaultSize(p))}</button></div>
       <div class="meta"><div><div class="name">${esc(p.name)}</div>
-        <div class="sub-cat"><span class="swatch" style="background:${garmentColor(p)}"></span>${DEPT[p.cat]} · ${esc(p.sub)}</div></div>
+        <div class="sub-cat"><span class="swatch" style="background:${garmentColor(p)}"></span>${DEPT[p.cat]} · ${esc(p.sub)}</div>${whyHTML(reason)}</div>
         ${priceHTML(p)}</div>
     </article>`;
   }
@@ -458,7 +469,7 @@
     renderModalRecs(p, m, placement);
   }
 
-  // Product page: "frequently bought together" as a bundle, plus "customers also bought"
+  // Product page: the top 5 for this product — 2 as "frequently bought together", 3 as "customers also bought"
   async function renderModalRecs(p, m, placement) {
     const res = await api(`/api/product/${p.id}`);
     if (!res || !m.open || +m.dataset.id !== p.id) return;
@@ -467,26 +478,24 @@
     let html = "";
     if (bundle.length) {
       const items = [p, ...bundle];
-      const full = items.reduce((s, q) => s + unitPrice(q), 0);
-      const total = unitPrice(p) + bundle.reduce((s, q) => s + unitPrice(q, { bundle: true }), 0);
-      html += `<div><h4>Frequently bought together</h4><div class="fbt">
+      const total = items.reduce((s, q) => s + unitPrice(q), 0);
+      html += `<div><h4>Frequently bought together${aiTag(res)}</h4><div class="fbt">
         <div class="fbt-items">${items.map((q, i) => `${i ? `<span class="fbt-plus">+</span>` : ""}
           <div class="fbt-item${i ? "" : " anchor"}"${i ? ` data-open="${q.id}" data-placement="bundle"` : ""}>
-            <div class="img">${garmentSVG(q)}</div><div class="n">${esc(q.name)}</div>${priceHTML(q)}</div>`).join("")}</div>
-        <div class="fbt-sum"><span class="muted">Bundle price</span><span class="total">${fmtMoney(total)}</span>
-          <span class="save">You save ${fmtMoney(full - total)} · ${Math.round(res.bundle_discount * 100)}% off the add-ons</span>
+            <div class="img">${garmentSVG(q)}</div><div class="n">${esc(q.name)}</div>${i ? whyHTML(reasonOf(res, q)) : ""}${priceHTML(q)}</div>`).join("")}</div>
+        <div class="fbt-sum"><span class="muted">Total for all ${items.length}</span><span class="total">${fmtMoney(total)}</span>
           <button class="btn btn-dark" id="bundleBtn">Add all ${items.length} to bag</button></div></div></div>`;
     }
-    if (also.length) html += `<div><h4>Customers also bought</h4><div class="mini-grid">${also.map(q => cardHTML(q, false, "product")).join("")}</div></div>`;
+    if (also.length) html += `<div><h4>Customers also bought${aiTag(res)}</h4><div class="mini-grid">${also.map(q => cardHTML(q, false, "product", reasonOf(res, q))).join("")}</div></div>`;
     box.innerHTML = html;
     box.hidden = !html;
     if (bundle.length) track("impression", "bundle", p.id, bundle.length);
     if (also.length) track("impression", "product", p.id, also.length);
     const btn = $("#bundleBtn", box);
     if (btn) btn.onclick = () => {
-      addToBag(p, m.dataset.size || defaultSize(p), placement, false, true);
-      bundle.forEach(q => addToBag(q, defaultSize(q), "bundle", true, true));
-      toast(`Bundle added to your bag — ${bundle.length + 1} pieces`);
+      addToBag(p, m.dataset.size || defaultSize(p), placement, true);
+      bundle.forEach(q => addToBag(q, defaultSize(q), "bundle", true));
+      toast(`Added to your bag — ${bundle.length + 1} pieces`);
       m.close();
     };
   }
@@ -541,8 +550,8 @@
     const list = res ? recsOf(res.products) : [];
     if (!list.length) { sec.hidden = true; return; }
     $("#foryouTitle").textContent = res.title;
-    $("#foryouSub").textContent = res.sub;
-    $("#foryouRail").innerHTML = list.map(p => cardHTML(p, false, "home")).join("");
+    $("#foryouSub").innerHTML = esc(res.sub) + aiTag(res);
+    $("#foryouRail").innerHTML = list.map(p => cardHTML(p, false, "home", reasonOf(res, p))).join("");
     sec.hidden = false;
     track("impression", "home", null, list.length);
   }
@@ -566,7 +575,8 @@
       m.innerHTML = `<div class="account-body">${closeBtn}
         <p class="eyebrow" style="margin:0">Your account</p><h3>${esc(c.name)}</h3>
         <div class="profile-facts"><div><b>${esc(countryName(c.country))}</b>country</div><div><b>${c.age ?? "—"}</b>age</div><div><b>${c.orders ?? "—"}</b>styles bought</div></div>
-        <p class="muted" style="font-size:.8rem">Customer no. ${c.id} · Your picks are based on everything you've bought with us.</p>
+        <p class="muted" style="font-size:.8rem">Customer no. ${c.id} · ${session.personal ? "Your picks are based on everything you've bought with us." : "Personalised picks are switched off."}
+          <button class="link-btn" data-privacy>Privacy settings</button></p>
         <button class="btn btn-ghost" id="signOut">Sign out</button></div>`;
       $("#signOut", m).onclick = () => { setCustomer(null); m.close(); };
     } else {
@@ -577,6 +587,7 @@
         <form class="account-form" id="signInForm"><input inputmode="numeric" pattern="[0-9]+" required placeholder="Customer number" aria-label="Customer number"><button class="btn btn-dark" type="submit">Sign in</button></form>
         ${demo.length ? `<div><div class="opt-label">Or try a demo customer</div><div class="demo-list">${demo.map(d => `<button class="demo" data-cid="${d.id}"><b>${esc(d.name)}</b><span>${esc(countryName(d.country))} · ${d.age} · ${d.orders} styles</span></button>`).join("")}</div></div>` : ""}
         <div><div class="opt-label">Or shop as a guest from</div><select id="guestCountry"><option value="">Choose a country</option>${COUNTRIES.map(c => `<option value="${esc(c)}"${c === session.country ? " selected" : ""}>${esc(countryName(c))}</option>`).join("")}</select></div>
+        <p class="muted" style="font-size:.8rem">How we use your purchases for recommendations: <button class="link-btn" data-privacy>Privacy settings</button></p>
       </div>`;
       $("#signInForm", m).onsubmit = async e => {
         e.preventDefault();
@@ -597,6 +608,57 @@
     m.showModal();
   }
   $("#accountBtn").onclick = openAccount;
+
+  /* ---------- Privacy: consent for tracking (§ 25 TDDDG) and objection to personalisation (Art. 21 GDPR) ---------- */
+  function setConsent(value) {
+    session.consent = value;
+    local.set("gf-consent", value);
+    $("#consentBar").hidden = true;
+  }
+  function renderConsent() {
+    if (!ONLINE || session.consent) return; // as a plain file nothing is tracked anyway
+    const bar = $("#consentBar");
+    bar.innerHTML = `<div class="wrap consent-inner">
+      <p><b>Your privacy.</b> With your consent we measure which recommendations help you — views, clicks, items added and orders.
+        Recommendations marked <span class="ai-tag">AI pick</span> are selected automatically by an AI system.</p>
+      <div class="consent-actions">
+        <button class="link-btn" data-privacy>Details</button>
+        <button class="btn btn-ghost" data-consent="no">Decline</button>
+        <button class="btn btn-dark" data-consent="yes">Accept</button>
+      </div></div>`;
+    bar.hidden = false;
+  }
+  function openPrivacy() {
+    const m = $("#privacyModal");
+    if ($("#accountModal").open) $("#accountModal").close();
+    m.innerHTML = `<div class="account-body">${closeBtn}
+      <p class="eyebrow" style="margin:0">Privacy</p><h3>Recommendations &amp; your data</h3>
+      <p>Recommendations marked <span class="ai-tag">AI pick</span> are chosen automatically by an AI system. It looks at purchase
+        patterns of all customers, the items you're viewing or have in your bag and — if you're signed in — your purchase history.
+        It never changes prices and makes no decision with legal effect about you.</p>
+      <label class="toggle"><input type="checkbox" id="pvTrack"${session.consent === "yes" ? " checked" : ""}>
+        <span><b>Measure recommendations</b>Record views, clicks, items added and orders so we can evaluate our recommendations.
+        Only with your consent (§ 25 TDDDG); you can withdraw it here at any time.</span></label>
+      <label class="toggle"><input type="checkbox" id="pvPersonal"${session.personal ? " checked" : ""}>
+        <span><b>Personalised recommendations</b>Use my purchase history for personal picks, based on our legitimate interest
+        (Art. 6(1)(f) GDPR). Untick to object (Art. 21 GDPR) — you'll then see the same picks as a guest.</span></label>
+      <button class="btn btn-dark" id="pvSave">Save settings</button></div>`;
+    $("#pvSave", m).onclick = () => {
+      setConsent($("#pvTrack", m).checked ? "yes" : "no");
+      session.personal = $("#pvPersonal", m).checked;
+      local.set("gf-personal", session.personal);
+      m.close(); renderForYou(); refreshCartRecs();
+      toast("Your privacy settings are saved.");
+    };
+    $(".close-modal", m).onclick = () => m.close();
+    m.onclick = e => { if (e.target === m) m.close(); };
+    m.showModal();
+  }
+  document.addEventListener("click", e => {
+    const c = e.target.closest("[data-consent]");
+    if (c) { setConsent(c.dataset.consent); toast(c.dataset.consent === "yes" ? "Thanks — you can change this in Privacy settings." : "Nothing is tracked. You can change this in Privacy settings."); return; }
+    if (e.target.closest("[data-privacy]")) { e.preventDefault(); openPrivacy(); }
+  });
 
   /* ---------- Shop grid with filters ---------- */
   const state = { cat: "all", sub: "all", color: "all", sort: "sold", q: "", shown: 24 };
@@ -663,32 +725,32 @@
     $("#calendar").innerHTML = `<div class="cal-row cal-head"><div></div><div class="cal-months">${months.map(m => `<span>${m}</span>`).join("")}<i class="today-tag" style="left:${todayPct}%">Today</i></div></div>` + rows;
   }
 
-  /* ---------- Monthly sales chart (single series, hover tooltip) ---------- */
+  /* ---------- Monthly pieces sold (single series, hover tooltip) — no revenue figures on the shop ---------- */
   function renderChart() {
     const data = GF.months;
     const W = 820, H = 300, M = { t: 24, r: 8, b: 30, l: 44 };
     const iw = W - M.l - M.r, ih = H - M.t - M.b;
-    const max = Math.max(...data.map(d => d.rev));
-    const step = Math.ceil(max / 4 / 5e6) * 5e6;
+    const max = Math.max(...data.map(d => d.units));
+    const step = Math.ceil(max / 4 / 5e4) * 5e4;
     const top = step * 4;
     const bw = iw / data.length;
     const y = v => M.t + ih - v / top * ih;
-    const peaks = new Set([...data].sort((a, b) => b.rev - a.rev).slice(0, 2).map(d => d.m));
+    const peaks = new Set([...data].sort((a, b) => b.units - a.units).slice(0, 2).map(d => d.m));
     let g = "";
-    for (let v = 0; v <= top; v += step) g += `<line class="grid-line" x1="${M.l}" x2="${W - M.r}" y1="${y(v)}" y2="${y(v)}"/><text class="axis-label" x="${M.l - 8}" y="${y(v) + 4}" text-anchor="end">$${v / 1e6}M</text>`;
+    for (let v = 0; v <= top; v += step) g += `<line class="grid-line" x1="${M.l}" x2="${W - M.r}" y1="${y(v)}" y2="${y(v)}"/><text class="axis-label" x="${M.l - 8}" y="${y(v) + 4}" text-anchor="end">${v / 1e3}k</text>`;
     const bars = data.map((d, i) => {
-      const x = M.l + i * bw, h = ih - (y(d.rev) - M.t), w = bw - 4;
-      const yy = y(d.rev);
+      const x = M.l + i * bw, w = bw - 4;
+      const yy = y(d.units);
       // bar with 4px rounded top, square at baseline
       const path = `M${x + 2} ${M.t + ih}V${yy + 4}q0-4 4-4h${w - 8}q4 0 4 4V${M.t + ih}Z`;
       const lab = d.m.endsWith("-01") ? `<text class="axis-label" x="${x + 2}" y="${H - 8}">${d.m.slice(0, 4)}</text>` : "";
-      const note = peaks.has(d.m) ? `<text class="note" x="${x + bw / 2}" y="${yy - 8}" text-anchor="middle">$${(d.rev / 1e6).toFixed(1)}M</text>` : "";
+      const note = peaks.has(d.m) ? `<text class="note" x="${x + bw / 2}" y="${yy - 8}" text-anchor="middle">${Math.round(d.units / 1e3)}k</text>` : "";
       return `<g data-i="${i}"><rect class="hit" x="${x}" y="${M.t}" width="${bw}" height="${ih}"/><path class="bar${peaks.has(d.m) ? " peak" : ""}" d="${path}"/>${note}${lab}</g>`;
     }).join("");
-    $("#monthChart").innerHTML = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Bar chart of monthly net sales">${g}<line x1="${M.l}" x2="${W - M.r}" y1="${M.t + ih}" y2="${M.t + ih}" stroke="#bfb3a3"/>${bars}</svg>`;
+    $("#monthChart").innerHTML = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Bar chart of pieces sold per month">${g}<line x1="${M.l}" x2="${W - M.r}" y1="${M.t + ih}" y2="${M.t + ih}" stroke="#bfb3a3"/>${bars}</svg>`;
     const first = new Date(data[0].m + "-01"), last = new Date(data.at(-1).m + "-01");
     const mf = d => d.toLocaleDateString("en-GB", { month: "short", year: "numeric" });
-    $("#chartMeta").textContent = `${mf(first)} – ${mf(last)} · total $${fmtBig(GF.kpi.revenue)}`;
+    $("#chartMeta").textContent = `${mf(first)} – ${mf(last)} · total ${fmtBig(GF.kpi.units)} pieces`;
 
     const tip = $("#tooltip"), card = $(".chart-card");
     $("#monthChart svg").addEventListener("mousemove", e => {
@@ -696,7 +758,7 @@
       if (!gEl) { tip.hidden = true; return; }
       const d = data[+gEl.dataset.i];
       const r = card.getBoundingClientRect();
-      tip.innerHTML = `<b>$${(d.rev / 1e6).toFixed(2)}M</b>${new Date(d.m + "-01").toLocaleDateString("en-GB", { month: "long", year: "numeric" })} · ${fmtBig(d.units)} pieces`;
+      tip.innerHTML = `<b>${fmtBig(d.units)} pieces</b>${new Date(d.m + "-01").toLocaleDateString("en-GB", { month: "long", year: "numeric" })}`;
       tip.style.left = (e.clientX - r.left) + "px"; tip.style.top = (e.clientY - r.top) + "px";
       tip.hidden = false;
     });
@@ -708,7 +770,7 @@
       <div class="dept">
         <div class="dept-top"><strong>${DEPT[c.cat]}</strong><span>${fmtBig(c.sold)} pieces · ${Math.round(c.sold / total * 100)}%</span></div>
         <div class="dept-track"><div class="dept-fill" data-w="${c.sold / maxSold * 100}"></div></div>
-        <small>$${fmtBig(c.rev)} net sales · avg. $${(c.rev / c.sold).toFixed(2)} per piece</small>
+        <small>${fmtInt(c.n)} styles in the range</small>
       </div>`).join("");
   }
 
@@ -719,29 +781,29 @@
     const lon0 = -130, lon1 = 135, lat0 = 18, lat1 = 62;
     const px = lon => (lon - lon0) / (lon1 - lon0) * W;
     const py = lat => (lat1 - lat) / (lat1 - lat0) * H;
-    const maxRev = Math.max(...GF.stores.map(s => s.rev));
+    const maxUnits = Math.max(...GF.stores.map(s => s.units));
     let gl = "";
     for (let lo = -120; lo <= 130; lo += 10) gl += `<line class="gl" x1="${px(lo)}" x2="${px(lo)}" y1="0" y2="${H}"/>`;
     for (let la = 20; la <= 60; la += 10) gl += `<line class="gl" x1="0" x2="${W}" y1="${py(la)}" y2="${py(la)}"/>`;
     const regions = [["North America", -98, 52], ["Europe", 2, 60], ["China", 108, 44]]
       .map(([n, lo, la]) => `<text class="region" x="${px(lo)}" y="${py(la)}" text-anchor="middle">${n}</text>`).join("");
-    const dots = [...GF.stores].sort((a, b) => b.rev - a.rev).map(s =>
-      `<circle class="dot" data-s="${s.id}" data-c="${esc(s.country)}" cx="${px(s.lon)}" cy="${py(s.lat)}" r="${4 + Math.sqrt(s.rev / maxRev) * 14}"><title>${CITY[s.city] || s.city}: $${fmtBig(s.rev)}</title></circle>`).join("");
-    $("#map").innerHTML = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Map of store locations sized by net sales">${gl}${regions}${dots}<g id="mapLbl"></g></svg>`;
+    const dots = [...GF.stores].sort((a, b) => b.units - a.units).map(s =>
+      `<circle class="dot" data-s="${s.id}" data-c="${esc(s.country)}" cx="${px(s.lon)}" cy="${py(s.lat)}" r="${4 + Math.sqrt(s.units / maxUnits) * 14}"><title>${CITY[s.city] || s.city}: ${fmtBig(s.units)} pieces sold</title></circle>`).join("");
+    $("#map").innerHTML = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Map of store locations sized by pieces sold">${gl}${regions}${dots}<g id="mapLbl"></g></svg>`;
 
     const countries = [...new Set(GF.stores.map(s => s.country))];
     $("#countryChips").innerHTML = [["all", "All countries"], ...countries.map(c => [c, countryName(c)])]
       .map(([v, l]) => `<button class="chip${v === activeCountry ? " active" : ""}" data-country="${esc(v)}">${esc(l)}</button>`).join("");
 
-    const ranked = [...GF.stores].sort((a, b) => b.rev - a.rev);
+    const ranked = [...GF.stores].sort((a, b) => b.units - a.units);
     const rank = new Map(ranked.map((s, i) => [s.id, i + 1]));
     const list = GF.stores.filter(s => activeCountry === "all" || s.country === activeCountry);
-    $("#storeList").innerHTML = list.sort((a, b) => b.rev - a.rev).map(s => `
+    $("#storeList").innerHTML = list.sort((a, b) => b.units - a.units).map(s => `
       <div class="store" data-s="${s.id}">
         <span class="country">${esc(countryName(s.country))}</span>
         <h4>${cityName(s.city)}</h4>
-        <dl><dt>Net sales</dt><dd>$${fmtBig(s.rev)}</dd><dt>Receipts</dt><dd>${fmtBig(s.inv)}</dd><dt>Pieces sold</dt><dd>${fmtBig(s.units)}</dd><dt>Team</dt><dd>${s.emp} people</dd></dl>
-        <span class="rank-pill">#${rank.get(s.id)} of ${GF.stores.length} stores</span>
+        <dl><dt>Pieces sold</dt><dd>${fmtBig(s.units)}</dd><dt>Team</dt><dd>${s.emp} people</dd></dl>
+        <span class="rank-pill">#${rank.get(s.id)} of ${GF.stores.length} by pieces sold</span>
       </div>`).join("");
     $$("#map .dot").forEach(d => d.classList.toggle("dim", activeCountry !== "all" && d.dataset.c !== activeCountry));
   }
@@ -749,7 +811,7 @@
     $$("#map .dot").forEach(d => d.classList.toggle("on", +d.dataset.s === id));
     $$(".store").forEach(d => d.classList.toggle("on", +d.dataset.s === id));
     const s = GF.stores.find(x => x.id === id), dot = $(`#map .dot[data-s="${id}"]`);
-    $("#mapLbl").innerHTML = s && dot ? `<text class="lbl" x="${+dot.getAttribute("cx")}" y="${+dot.getAttribute("cy") - +dot.getAttribute("r") - 6}" text-anchor="middle">${esc(CITY[s.city] || s.city)} · $${fmtBig(s.rev)}</text>` : "";
+    $("#mapLbl").innerHTML = s && dot ? `<text class="lbl" x="${+dot.getAttribute("cx")}" y="${+dot.getAttribute("cy") - +dot.getAttribute("r") - 6}" text-anchor="middle">${esc(CITY[s.city] || s.city)} · ${fmtBig(s.units)} pieces</text>` : "";
   }
   $("#countryChips").addEventListener("click", e => { const c = e.target.closest("[data-country]"); if (c) { activeCountry = c.dataset.country; renderStores(); } });
   $("#map").addEventListener("mouseover", e => { const d = e.target.closest(".dot"); if (d) highlightStore(+d.dataset.s); });
@@ -773,5 +835,25 @@
   renderAnnounce(); renderHero(); renderTiles(); renderRail();
   renderChips(); renderGrid(); renderCalendar(); renderChart(); renderStores(); renderBag();
   renderAccountBtn(); renderForYou(); restoreBag();
+  showDemoNotice(renderConsent);
+
+  // Notice before entering: university project, not a real shop. Shown once per browser session;
+  // it can only be closed with the button, so nobody enters the shop without having seen it.
+  function showDemoNotice(then) {
+    let seen = false;
+    try { seen = sessionStorage.getItem("gf-notice") === "1"; } catch { /* storage unavailable */ }
+    const m = $("#demoNotice");
+    if (seen || !m?.showModal) { then(); return; }
+    let ok = false;
+    m.addEventListener("cancel", e => e.preventDefault());
+    // browsers may still close a dialog on Esc without prior user interaction: then simply reopen it
+    m.addEventListener("close", () => { if (!ok) m.showModal(); });
+    $("#demoNoticeOk", m).onclick = () => {
+      ok = true;
+      try { sessionStorage.setItem("gf-notice", "1"); } catch { /* storage unavailable */ }
+      m.close(); then();
+    };
+    m.showModal();
+  }
   setupReveal();
 })();

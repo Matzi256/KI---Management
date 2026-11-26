@@ -4,8 +4,10 @@ from tkinter import ttk
 import numpy as np
 import pandas as pd
 from apriori import lade_regeln
-from empfehlungen import FEATURES, Engine, lade_evaluation
-from shop_server import db, web_kaeufe
+from empfehlungen import (FEATURES, LAMBDA_MAX, LAMBDA_STANDARD, PUSH_PLAETZE, Engine,
+                          lade_evaluation)
+from empfehlungen import TOP_N as EMPF_N  # Länge der Empfehlungslisten (Top 5); TOP_N unten gilt für Tabellen
+from shop_server import db, lade_steuerung, setze_liste, speichere_lambda, web_kaeufe
 from klassifikation import lade_modell, vorhersage, werte
 from kunden import lade_kaeufe, lade_kunden, kaeufer, historie
 
@@ -19,6 +21,7 @@ model = lade_modell()
 kaeufe = lade_kaeufe()
 kunden = lade_kunden()
 engine = Engine(kaeufe=kaeufe, kunden=kunden, datum=pd.Timestamp.today())  # dieselbe Engine wie im Web-Shop
+engine.steuerung(*lade_steuerung())  # λ, Sperr- und Push-Liste des Category Managements
 
 COLUMNS = ["Product ID", "Category", "Sub Category", "Description EN", "Color", "Sizes", "Production Cost"]
 WIDTHS  = [80, 90, 170, 320, 90, 110, 110]
@@ -36,10 +39,13 @@ ttk.Label(mode_bar, text="Analyse:").pack(side="left")
 mode_var = tk.StringVar(value="apriori")
 for value, text in [("apriori", "Apriori (Warenkorb)"), ("klassifikation", "Klassifikation (Kundenprofil)"),
                     ("kombiniert", "Kombiniert (Warenkorb + Kundenprofil)"),
-                    ("engine_produkt", "Engine: Produktseite"), ("engine_kunde", "Engine: Kunde")]:
+                    ("engine_produkt", "Engine: Produktseite"), ("engine_kunde", "Engine: Kunde"),
+                    ("vergleich", "Baseline vs. KI")]:
     ttk.Radiobutton(mode_bar, text=text, value=value, variable=mode_var,
                     style="Toolbutton").pack(side="left", padx=(4, 0))
 ttk.Button(mode_bar, text="Shop-Monitor", command=lambda: show_monitor()).pack(side="right")
+ttk.Button(mode_bar, text="Category Management",
+           command=lambda: show_steuerung()).pack(side="right", padx=6)
 
 # Filterleiste
 bar = ttk.Frame(root, padding=8)
@@ -258,16 +264,48 @@ engine_info = ttk.Label(engine_frame, justify="left")
 engine_info.pack(fill="x", pady=(0, 6))
 engine_table_frame = ttk.Frame(engine_frame)
 engine_table_frame.pack(fill="both", expand=True)
-ENGINE_COLUMNS = ["Rang", "Product ID", "Sub Category", "Description EN", "Preis", "Quellen",
-                  "CF", "Sub-Regel", "Sequenz", "Profil", "Score", "Status"]
+ENGINE_COLUMNS = ["Rang", "Product ID", "Sub Category", "Description EN", "Preis", "DB", "DB-Klasse",
+                  "Relevanz", "P(Retoure)", "Erw. DB", "Score", "Status", "Begründung", "Quellen"]
 engine_tree = make_table(engine_table_frame, ENGINE_COLUMNS,
-                         [45, 110, 150, 270, 65, 170, 50, 65, 60, 55, 70, 220],
-                         ("Product ID", "Sub Category", "Description EN", "Quellen", "Status"), height=9,
-                         expandable=True)
+                         [40, 70, 115, 170, 55, 55, 60, 70, 70, 60, 65, 175, 250, 80],
+                         ("Product ID", "Sub Category", "Description EN", "DB-Klasse", "Begründung", "Quellen",
+                          "Status"), height=9, expandable=True)
 engine_tree.tag_configure("empfohlen", foreground="#7a2430")
 engine_tree.tag_configure("gefiltert", foreground="gray55")
+
+# Warenkorb-Vergleich: Baselines und KI-System für denselben Test-Warenkorb nebeneinander
+cmp_frame = ttk.LabelFrame(root, text="Warenkorb: Baseline vs. KI", padding=8)
+cmp_bar = ttk.Frame(cmp_frame)
+cmp_bar.pack(fill="x", pady=(0, 4))
+cmp_korb = []
+ttk.Button(cmp_bar, text="Ausgewähltes Produkt in den Warenkorb", command=lambda: korb_add()).pack(side="left")
+ttk.Button(cmp_bar, text="Letztes entfernen", command=lambda: korb_pop()).pack(side="left", padx=6)
+ttk.Button(cmp_bar, text="Leeren", command=lambda: korb_leeren()).pack(side="left")
+ttk.Label(cmp_bar, text="Kundennummer (optional):").pack(side="left", padx=(16, 0))
+cmp_customer = tk.StringVar()
+cmp_entry = ttk.Entry(cmp_bar, textvariable=cmp_customer, width=10)
+cmp_entry.pack(side="left", padx=4)
+cmp_entry.bind("<Return>", lambda e: show_vergleich())
+ttk.Button(cmp_bar, text="Anzeigen", command=lambda: show_vergleich()).pack(side="left")
+cmp_info = ttk.Label(cmp_frame, justify="left")
+cmp_info.pack(fill="x", pady=(0, 6))
+cmp_top = ttk.Frame(cmp_frame)
+cmp_top.pack(fill="both", expand=True)
+CMP_COLUMNS = ["#", "Product ID", "Description EN", "Preis", "DB", "Klasse", "Erw. DB"]
+CMP_WIDTHS = [30, 75, 230, 60, 60, 65, 70]
+cmp_tables = {}
+for key, titel in [("top", "Top-Seller 30 Tage (Baseline)"), ("apriori", "Apriori Unterkategorien (Baseline)")]:
+    f = ttk.LabelFrame(cmp_top, text=titel, padding=4)
+    f.pack(side="left", fill="both", expand=True, padx=(0, 6))
+    cmp_tables[key] = (f, make_table(f, CMP_COLUMNS, CMP_WIDTHS, ("Description EN", "Klasse"), height=5))
+f = ttk.LabelFrame(cmp_frame, text="KI-System", padding=4)
+f.pack(fill="both", expand=True, pady=(6, 0))
+cmp_tables["ki"] = (f, make_table(f, CMP_COLUMNS + ["Relevanz", "P(Retoure)", "Score", "Begründung"],
+                                  CMP_WIDTHS + [75, 75, 75, 300], ("Description EN", "Klasse", "Begründung"),
+                                  height=5))
+
 MODE_FRAMES = {"apriori": rec_frame, "klassifikation": cls_frame, "kombiniert": combo_frame,
-               "engine_produkt": engine_frame, "engine_kunde": engine_frame}
+               "engine_produkt": engine_frame, "engine_kunde": engine_frame, "vergleich": cmp_frame}
 demo_customers = []
 
 tree = ttk.Treeview(frame, columns=COLUMNS, show="headings")
@@ -419,9 +457,9 @@ def fill_engine_table(df):
         p = engine.produkte.loc[pid]
         tag = "empfohlen" if r["status"] == "empfohlen" else "" if r["status"] == "Reserve" else "gefiltert"
         insert_product_row(engine_tree, pid, [
-            r["rang"] or "", pid, p["sub"], p["name"], f"{p['price']:.2f}", r["quellen"],
-            f"{r['cf']:.2f}", f"{np.exp(r['subregel']):.3f}×", f"{r['sequenz']:.1%}", f"{r['profil']:+.2f}",
-            f"{r['score']:.5f}", r["status"]], tags=(tag,))
+            r["rang"] or "", pid, p["sub"], p["name"], f"{p['price']:.2f}", f"{r['db']:.2f}", r["db_klasse"],
+            f"{r['relevanz']:.4%}", f"{r['p_retoure']:.2%}", f"{r['erw_db']:.4f}", f"{r['score']:.5f}",
+            r["status"], r["grund_de"], r["quellen"]], tags=(tag,))
 
 
 def show_engine():
@@ -435,12 +473,11 @@ def show_engine():
         if product_id is None:
             engine_frame.config(text="Engine: Produktseite – Produkt anklicken")
             return
-        df = engine.fuer_produkt(product_id, cid, n=6, extra=extra)
+        df = engine.fuer_produkt(product_id, cid, n=EMPF_N, extra=extra)
         engine_frame.config(text=f"Engine: Produktseite zu {product_id} – {engine.produkte.at[product_id, 'name']}"
                                  + (f", eingeloggt als Kunde {cid}" if cid else ", Gast"))
-        engine_info.config(text="Website: die ersten 2 Empfehlungen als Bundle „Frequently bought together“ (−10 % auf die "
-                                "Ergänzungen), die nächsten 4 als „Customers also bought“.  "
-                                "Substitute aus derselben Unterkategorie werden ausgefiltert.")
+        engine_info.config(text=f"Website: Top {EMPF_N} – die ersten 2 als „Frequently bought together“, die nächsten 3 als "
+                                "„Customers also bought“, je mit Begründung.\n" + score_text(df))
     else:
         engine_hint.config(text="")
         if cid is None:
@@ -461,13 +498,78 @@ def show_engine():
             info += (f"\nFollow-up-E-Mail (Sequenzmodell): {mail['tage_nach_kauf']} Tage nach dem letzten Kauf, "
                      f"Themen: " + ", ".join(f"{s} ({p:.1%})" for s, p in mail["naechste_subs"])
                      + f" → Produkte {', '.join(map(str, mail['produkte']))}")
-        engine_info.config(text=info)
+        engine_info.config(text=info + "\n" + score_text(df))
     fill_engine_table(df)
+
+
+def score_text(df):
+    lam = df.attrs.get("lam", engine.lam)
+    text = (f"Score = Relevanz × (1 − P(Retoure)) × (DB / {engine.db_ref:.2f} $)^λ  mit λ = {lam:.2f}"
+            f"  ·  Sperrliste {len(engine.sperre)}, Push-Liste {len(engine.push)} Artikel")
+    if df.attrs.get("negativer_korb"):
+        text += f"  ·  Warenkorb-DB {df.attrs['korb_db']:.2f} $ negativ → λ auf Maximum {LAMBDA_MAX:g} gesetzt"
+    return text
+
+
+def korb_add():
+    pid = selected_product()
+    if pid is not None and pid not in cmp_korb:
+        cmp_korb.append(pid)
+    show_vergleich()
+
+
+def korb_pop():
+    if cmp_korb:
+        cmp_korb.pop()
+    show_vergleich()
+
+
+def korb_leeren():
+    cmp_korb.clear()
+    show_vergleich()
+
+
+def show_vergleich():
+    value = cmp_customer.get().strip()
+    cid = int(value) if value.isdigit() and int(value) in kunden.index else None
+    extra = web_kaeufe(cid)
+    for f, t in cmp_tables.values():
+        t.delete(*t.get_children())
+    if not cmp_korb:
+        cmp_info.config(text="Produkt in der Liste oben anklicken und „in den Warenkorb“ legen – dann erscheinen "
+                             f"die Top {EMPF_N} von Top-Seller-Baseline, Apriori-Baseline und KI-System nebeneinander.")
+        return
+    ctx = engine.kontext(cid, items=cmp_korb, extra=extra)
+    df = engine.empfehlen(ctx, "warenkorb", EMPF_N)
+    listen = {"top": engine.kennzahlen(ctx, engine.baseline_topseller(ctx, EMPF_N)),
+              "apriori": engine.kennzahlen(ctx, engine.baseline_apriori(ctx, EMPF_N)),
+              "ki": df[df["status"] == "empfohlen"].sort_values("rang")}
+    titel = {"top": "Top-Seller 30 Tage (Baseline)", "apriori": "Apriori Unterkategorien (Baseline)",
+             "ki": "KI-System"}
+    basis = listen["top"]["erw_db"].sum()
+    for key, d in listen.items():
+        f, t = cmp_tables[key]
+        summe = d["erw_db"].sum()
+        uplift = f" ({summe / basis - 1:+.0%} ggü. Top-Seller)" if basis and key != "top" else ""
+        f.config(text=f"{titel[key]} – Σ erwarteter DB {summe:.4f} ${uplift} · Σ DB {d['db'].sum():.2f} $ "
+                      f"· Ø Relevanz {d['relevanz'].mean():.4%}")
+        for rang, (pid, r) in enumerate(d.iterrows(), 1):
+            p = engine.produkte.loc[pid]
+            werte = [rang, pid, p["name"], f"{p['price']:.2f}", f"{r['db']:.2f}", r["db_klasse"], f"{r['erw_db']:.4f}"]
+            if key == "ki":
+                werte += [f"{r['relevanz']:.4%}", f"{r['p_retoure']:.2%}", f"{r['score']:.5f}", r["grund_de"]]
+            t.insert("", "end", values=werte)
+    namen = ", ".join(f"{pid} {engine.produkte.at[pid, 'sub']}" for pid in cmp_korb)
+    cmp_info.config(text=f"Warenkorb ({len(cmp_korb)}): {namen}  ·  DB des Warenkorbs {engine.db[cmp_korb].sum():.2f} $"
+                         + (f"  ·  Kunde {cid}" if cid else "  ·  Gast") + "\n" + score_text(df)
+                         + "\nAlle drei Listen durchlaufen dieselben festen Regeln (schon gekauft / im Warenkorb, "
+                           "Sperrliste, Größe). Erwarteter DB = Relevanz × (1 − P(Retoure)) × DB.")
 
 
 def on_select(_=None):
     {"apriori": show_recommendations, "klassifikation": show_classification,
-     "kombiniert": show_combined, "engine_produkt": show_engine, "engine_kunde": show_engine}[mode_var.get()]()
+     "kombiniert": show_combined, "engine_produkt": show_engine, "engine_kunde": show_engine,
+     "vergleich": show_vergleich}[mode_var.get()]()
 
 
 def switch_mode(*_):
@@ -484,8 +586,198 @@ for col, width in zip(COLUMNS, WIDTHS):
     tree.heading(col, text=col, command=lambda c=col: sort_by(c))
     tree.column(col, width=width, anchor="e" if col in ("Product ID", "Production Cost") else "w")
 
-# Shop-Monitor: Offline-Evaluation, Ranking-Modell und A/B-Test aus dem Web-Shop
+# Steuerung durch das Category Management: λ, Sperr- und Push-Liste (gilt sofort auch für die Website)
+steuer = {}
+
+
+def show_steuerung():
+    if steuer.get("win") and steuer["win"].winfo_exists():
+        steuer["win"].lift()
+        return
+    win = steuer["win"] = tk.Toplevel(root)
+    win.title("Steuerung – Category Management")
+    win.geometry("1180x660")
+    lam = lade_steuerung()[0]
+
+    f = ttk.LabelFrame(win, text="Profitgewichtung λ", padding=10)
+    f.pack(fill="x", padx=8, pady=8)
+    ttk.Label(f, justify="left", text=(
+        "Score = Relevanz × (1 − P(Retoure)) × (DB / Median-DB)^λ.   λ = 0: nur Relevanz (Kaufwahrscheinlichkeit) · "
+        f"λ = {LAMBDA_MAX:g}: erwarteter Deckungsbeitrag.\n"
+        f"Standard {LAMBDA_STANDARD:g} (bester Kompromiss in der Offline-Evaluation, siehe Shop-Monitor). "
+        f"Die Profitgewichtung ist auf {LAMBDA_MAX:g} begrenzt; Warenkörbe mit negativem Deckungsbeitrag "
+        "bekommen automatisch das Maximum."), wraplength=1120).pack(anchor="w")
+    row = ttk.Frame(f)
+    row.pack(fill="x", pady=(8, 0))
+    lam_var = tk.DoubleVar(value=lam)
+    wert = ttk.Label(row, width=8)
+    ttk.Scale(row, from_=0, to=LAMBDA_MAX, variable=lam_var, length=420,
+              command=lambda v: wert.config(text=f"λ = {float(v):.2f}")).pack(side="left")
+    wert.config(text=f"λ = {lam:.2f}")
+    wert.pack(side="left", padx=8)
+    stand = ttk.Label(row, foreground="gray40")
+
+    def lambda_speichern():
+        speichere_lambda(round(lam_var.get(), 2))
+        anwenden()
+        stand.config(text=f"gespeichert {pd.Timestamp.now():%H:%M:%S} – gilt ab der nächsten Anfrage der Website")
+
+    ttk.Button(row, text="Übernehmen", command=lambda_speichern).pack(side="left", padx=8)
+    stand.pack(side="left")
+
+    listen = ttk.Frame(win)
+    listen.pack(fill="both", expand=True, padx=8, pady=(0, 8))
+    tabellen = {}
+    for liste, titel in [("sperre", "Sperrliste – nie empfehlen (feste Regel, auch für die Baseline)"),
+                         ("push", f"Push-Liste – max. {PUSH_PLAETZE} Platz je Liste, feste Regeln gelten weiter")]:
+        lf = ttk.LabelFrame(listen, text=titel, padding=6)
+        lf.pack(side="left", fill="both", expand=True, padx=(0, 6))
+        bar = ttk.Frame(lf)
+        bar.pack(fill="x", pady=(0, 4))
+        var = tk.StringVar()
+        ttk.Label(bar, text="Product ID:").pack(side="left")
+        ttk.Entry(bar, textvariable=var, width=8).pack(side="left", padx=4)
+        ttk.Button(bar, text="Hinzufügen", command=lambda l=liste, v=var: hinzufuegen(l, v.get())).pack(side="left")
+        ttk.Button(bar, text="Markiertes Produkt",
+                   command=lambda l=liste: hinzufuegen(l, selected_product())).pack(side="left", padx=4)
+        ttk.Button(bar, text="Entfernen", command=lambda l=liste: entfernen(l)).pack(side="right")
+        tf = ttk.Frame(lf)
+        tf.pack(fill="both", expand=True)
+        tabellen[liste] = make_table(tf, ["Product ID", "Description EN", "Sub Category", "seit"],
+                                     [75, 200, 130, 120], ("Description EN", "Sub Category", "seit"), height=14)
+    hinweis = ttk.Label(win, foreground="gray40")
+    hinweis.pack(anchor="w", padx=10, pady=(0, 8))
+
+    def fuellen():
+        with db() as con:
+            rows = con.execute("SELECT product, liste, ts FROM listen ORDER BY ts DESC").fetchall()
+        for t in tabellen.values():
+            t.delete(*t.get_children())
+        for pid, liste, ts in rows:
+            if liste in tabellen and pid in engine.produkte.index:
+                p = engine.produkte.loc[pid]
+                tabellen[liste].insert("", "end", iid=str(pid), values=[pid, p["name"], p["sub"], ts.replace("T", " ")])
+
+    def anwenden():
+        engine.steuerung(*lade_steuerung())
+        fuellen()
+        on_select()
+
+    def hinzufuegen(liste, pid):
+        pid = int(pid) if str(pid).strip().isdigit() else None
+        if pid is None or pid not in engine.produkte.index:
+            hinweis.config(text="Unbekannte Product ID – Produkt in der Hauptliste markieren oder ID eingeben.")
+            return
+        setze_liste(pid, liste, True)
+        hinweis.config(text=f"Produkt {pid} auf der {'Sperrliste' if liste == 'sperre' else 'Push-Liste'}.")
+        anwenden()
+
+    def entfernen(liste):
+        for iid in tabellen[liste].selection():
+            setze_liste(int(iid), liste, False)
+        anwenden()
+
+    fuellen()
+
+
+# Shop-Monitor: Offline-Evaluation, Trade-off-Kurve, Modelle und A/B-Test aus dem Web-Shop
 monitor = {}
+
+
+def fmt_kennzahl(col, v):
+    if isinstance(v, str):
+        return v
+    if col.startswith(("Hit-Rate", "Precision")):
+        return f"{v:.3%}"
+    if col in ("Abdeckung", "Regelverstöße"):
+        return f"{v:.2%}"
+    if col.startswith("Uplift"):
+        return f"{v:+.0%}"
+    if "DB" in col:
+        return f"{v:,.3f} $" if v < 10 else f"{v:,.2f} $"
+    if col == "lambda":
+        return f"{v:.2f}"
+    return str(v)
+
+
+# Diagramm-Farben (Referenzpalette, Slots 1–3 gelten paarweise als farbfehlsichtig unterscheidbar)
+FARBE = {"ki": "#257de0", "top": "#f47230", "apriori": "#00b894"}
+TINTE, TINTE2, GITTER, ACHSE = "#191919", "#666666", "#e7e7e7", "#c2c2c2"
+
+
+def zeichne_tradeoff(canvas, ev, hit):
+    """Erwarteter DB je Warenkorb über der Hit-Rate, je λ ein Punkt; Baselines als Referenzpunkte.
+    Die Hit-Rate-Achse ist auf den Datenbereich gezoomt (Streudiagramm), die DB-Achse beginnt bei 0."""
+    canvas.delete("all")
+    W, H = int(canvas["width"]), int(canvas["height"])
+    L, R, T, B = 64, 70, 58, 44
+    kurve = ev["kurve"]
+    basis = {"top": ev["ergebnis"][0], "apriori": ev["ergebnis"][1]}
+    punkte = [(k[hit], k["Erw. DB je Warenkorb"]) for k in kurve] + \
+             [(b[hit], b["Erw. DB je Warenkorb"]) for b in basis.values()]
+    x_lo, x_hi = min(p[0] for p in punkte), max(p[0] for p in punkte)
+    pad = (x_hi - x_lo) * 0.15 or x_hi * 0.1 or 1
+    x_lo, x_hi = max(x_lo - pad, 0), x_hi + pad
+    y_max = max(p[1] for p in punkte) * 1.15 or 1
+    px = lambda v: L + (v - x_lo) / (x_hi - x_lo) * (W - L - R)
+    py = lambda v: H - B - v / y_max * (H - T - B)
+    font, bold = ("Segoe UI", 8), ("Segoe UI", 8, "bold")
+
+    for i in range(5):  # Gitter und Achsenbeschriftung
+        yv, xv = y_max * i / 4, x_lo + (x_hi - x_lo) * i / 4
+        canvas.create_line(L, py(yv), W - R, py(yv), fill=GITTER)
+        canvas.create_text(L - 6, py(yv), text=f"{yv:.2f} $", anchor="e", fill=TINTE2, font=font)
+        canvas.create_text(px(xv), H - B + 12, text=f"{xv:.2%}", fill=TINTE2, font=font)
+    canvas.create_line(L, H - B, W - R, H - B, fill=ACHSE)
+    canvas.create_text((L + W - R) / 2, H - 10, text=f"{hit} (Treffer unter den Top {ev['k']})", fill=TINTE2, font=font)
+    canvas.create_text(8, T - 16, text="Erwarteter DB je Warenkorb", anchor="w", fill=TINTE2, font=font)
+
+    lx = 8  # Legende in eigener Zeile über dem Diagramm
+    for farbe, form, text in [(FARBE["ki"], "kreis", "KI-System je λ (fett: aktuelles λ)"),
+                              (FARBE["top"], "rect", "Top-Seller"), (FARBE["apriori"], "diamant", "Apriori")]:
+        if form == "kreis":
+            canvas.create_oval(lx, 9, lx + 10, 19, fill=farbe, outline="")
+        elif form == "rect":
+            canvas.create_rectangle(lx, 9, lx + 10, 19, fill=farbe, outline="")
+        else:
+            canvas.create_polygon(lx + 5, 8, lx + 10, 14, lx + 5, 20, lx, 14, fill=farbe, outline="")
+        t = canvas.create_text(lx + 14, 14, text=text, anchor="w", fill=TINTE2, font=font)
+        lx = canvas.bbox(t)[2] + 16
+
+    tipp = canvas.create_text(W - R, T - 16, text="", anchor="e", fill=TINTE, font=font)
+
+    def hover(item, text):
+        canvas.tag_bind(item, "<Enter>", lambda e: canvas.itemconfig(tipp, text=text))
+        canvas.tag_bind(item, "<Leave>", lambda e: canvas.itemconfig(tipp, text=""))
+
+    xy = [(px(k[hit]), py(k["Erw. DB je Warenkorb"])) for k in kurve]
+    alle = xy + [(px(b[hit]), py(b["Erw. DB je Warenkorb"])) for b in basis.values()]
+
+    def label(x, y, text, f=font):
+        # rechts vom Punkt, außer dort liegt ein anderer Punkt oder der Rand → links
+        rechts_frei = all(not (x < ox < x + 60 and abs(oy - y) < 12) for ox, oy in alle) and x + 60 < W
+        canvas.create_text(x + 10 if rechts_frei else x - 10, y, text=text, anchor="w" if rechts_frei else "e",
+                           fill=TINTE, font=f)
+
+    canvas.create_line(*[c for p in xy for c in p], fill=FARBE["ki"], width=2)
+    oben = {i: n % 2 == 0 for n, i in enumerate(sorted(range(len(xy)), key=lambda i: xy[i][0]))}
+    for i, (k, (x, y)) in enumerate(zip(kurve, xy)):
+        aktiv = abs(k["lambda"] - engine.lam) < 1e-9
+        r = 7 if aktiv else 5
+        m = canvas.create_oval(x - r, y - r, x + r, y + r, fill=FARBE["ki"], outline="#ffffff", width=2)
+        # λ-Beschriftung abwechselnd über und unter den Punkten (nach x sortiert), damit nichts kollidiert
+        canvas.create_text(x, y - 14 if oben[i] else y + 15, text=f"λ {k['lambda']:g}", fill=TINTE,
+                           font=bold if aktiv else font)
+        hover(m, f"KI λ = {k['lambda']:g}: Hit-Rate {k[hit]:.3%} · erw. DB {k['Erw. DB je Warenkorb']:.3f} $")
+    for key, name in [("top", "Top-Seller"), ("apriori", "Apriori")]:
+        b = basis[key]
+        x, y = px(b[hit]), py(b["Erw. DB je Warenkorb"])
+        if key == "top":
+            m = canvas.create_rectangle(x - 5, y - 5, x + 5, y + 5, fill=FARBE[key], outline="#ffffff", width=2)
+        else:
+            m = canvas.create_polygon(x, y - 7, x + 7, y, x, y + 7, x - 7, y, fill=FARBE[key], outline="#ffffff", width=2)
+        label(x, y, name)
+        hover(m, f"{name}: Hit-Rate {b[hit]:.3%} · erw. DB {b['Erw. DB je Warenkorb']:.3f} $")
 
 
 def show_monitor():
@@ -494,7 +786,7 @@ def show_monitor():
         return refresh_monitor()
     win = monitor["win"] = tk.Toplevel(root)
     win.title("Shop-Monitor – Global Fashion")
-    win.geometry("1250x820")
+    win.geometry("1320x960")
 
     def box(parent, title, columns, widths, height, side=None):
         f = ttk.LabelFrame(parent, text=title, padding=6)
@@ -502,49 +794,81 @@ def show_monitor():
         return f, make_table(f, columns, widths, (columns[0],), height=height)
 
     ev = lade_evaluation()
+    if ev and "kurve" not in ev:
+        ev = None  # Auswertung im alten Format
     row1 = ttk.Frame(win)
     row1.pack(fill="both", expand=True, padx=4)
     titel = "Offline-Evaluation – noch nicht gerechnet (python empfehlungen.py)"
     if ev:
         titel = (f"Offline-Evaluation: Training bis {ev['stichtag_training']}, Test ab {ev['stichtag_test']}, "
-                 f"Käufe der nächsten {ev['label_tage']} Tage, {ev['kunden']:,} Testkunden · "
+                 f"Käufe der nächsten {ev['label_tage']} Tage, {ev['kunden']:,} Testkunden, Top {ev['k']} · "
                  f"Kandidaten-Recall {ev['kandidaten_recall']:.1%}".replace(",", "."))
     cols = list(ev["ergebnis"][0]) if ev else ["Strategie"]
-    _, t = box(row1, titel, cols, [260] + [105] * (len(cols) - 1), 5, side="left")
+    breiten = {"Strategie": 240, "Erw. DB je Warenkorb": 150, "Real. DB je 1.000 Empf.": 160}
+    _, t = box(row1, titel, cols, [breiten.get(c, 95) for c in cols], 3, side="left")
     for r in (ev["ergebnis"] if ev else []):
-        t.insert("", "end", values=[r["Strategie"]] + [f"{v:.3%}" if v < 1 else f"{v:.2f}" for v in list(r.values())[1:]])
-    _, t = box(row1, "Ranking-Modell (logistische Regression)", ["Merkmal", "Gewicht"], [140, 80], 5, side="left")
+        t.insert("", "end", values=[fmt_kennzahl(c, r[c]) for c in cols])
+    _, t = box(row1, "Relevanzmodell", ["Merkmal", "Gewicht"], [130, 70], 3, side="left")
     if engine.ranker:
         for f, w in sorted(zip(FEATURES, engine.ranker.g["w"]), key=lambda x: -abs(x[1])):
             t.insert("", "end", values=[f, f"{w:+.3f}"])
+
+    if ev:
+        g = ev.get("retourenmodell") or {}
+        e = ev["erfolgskriterium"]
+        text = (f"Erfolgskriterium (Canvas): ≥ 10 % mehr erwarteter DB bei max. 5 % geringerer Hit-Rate → "
+                f"DB {e['db_uplift']:+.0%}, Hit-Rate {e['hitrate_aenderung']:+.0%}: "
+                f"{'erfüllt' if e['erfuellt'] else 'nicht erfüllt'} (λ = {ev['lambda_standard']:g}).\n"
+                f"Bei rund 25–35 Treffern je Strategie sind Unterschiede in der Hit-Rate statistisch kaum belastbar.")
+        if g:
+            text += (f"\nRetourenmodell: Retourenquote {g['retourenquote']:.2%} im Training, kalibrierte Vorhersage "
+                     f"{g['min']:.2%} – {g['max']:.2%} je Artikel (synthetische Daten: kaum Unterschiede).")
+        ttk.Label(win, text=text, justify="left", foreground="gray25").pack(anchor="w", padx=10)
+
+        row2 = ttk.Frame(win)
+        row2.pack(fill="both", expand=True, padx=4)
+        hit = f"Hit-Rate@{ev['k']}"
+        kcols = list(ev["kurve"][0])
+        _, t = box(row2, "Trade-off je λ (Tabelle)", kcols,
+                   [55] + [150 if "DB" in c else 85 for c in kcols[1:]], 5, side="left")
+        for k in ev["kurve"]:
+            t.insert("", "end", values=[fmt_kennzahl(c, k[c]) for c in kcols])
+        cf = ttk.LabelFrame(row2, text="Trade-off: erwarteter DB vs. Hit-Rate", padding=4)
+        cf.pack(side="left", fill="both", padx=4, pady=4)
+        canvas = tk.Canvas(cf, width=600, height=270, background="#ffffff", highlightthickness=0)
+        canvas.pack()
+        zeichne_tradeoff(canvas, ev, hit)
+        monitor["chart"] = (canvas, ev, hit)
 
     bar = ttk.Frame(win, padding=(8, 4))
     bar.pack(fill="x")
     ttk.Button(bar, text="Aktualisieren", command=lambda: refresh_monitor()).pack(side="left")
     monitor["stand"] = ttk.Label(bar, foreground="gray40")
     monitor["stand"].pack(side="left", padx=10)
-    ttk.Label(bar, text="Variante A = Bestseller (Kontrolle), B = Engine · Website mit ?variant=A oder ?variant=B "
-                        "auf eine Gruppe festlegen", foreground="gray40").pack(side="right")
+    ttk.Label(bar, text="A = Top-Seller-Baseline (Kontrolle), B = KI-System · Website mit ?variant=A oder ?variant=B "
+                        "festlegen · gezählt werden nur Besucher mit Einwilligung", foreground="gray40").pack(side="right")
 
     _, monitor["ab"] = box(win, "A/B-Test im Web-Shop",
                            ["Variante", "Besucher", "Impressions", "Klicks", "CTR", "Adds aus Empf.", "Bestellungen",
                             "Umsatz", "Ø Bestellwert", "Attach-Rate", "Umsatz/Besucher"],
-                           [180, 80, 90, 70, 70, 100, 100, 90, 100, 90, 110], 3)
-    row2 = ttk.Frame(win)
-    row2.pack(fill="both", expand=True, padx=4)
-    _, monitor["platz"] = box(row2, "Platzierungen", ["Platzierung", "Variante", "Impressions", "Klicks", "CTR", "Adds"],
-                              [140, 70, 90, 70, 70, 60], 9, side="left")
-    _, monitor["events"] = box(row2, "Letzte Ereignisse", ["Zeit", "Variante", "Typ", "Platzierung", "Produkt",
+                           [200, 80, 90, 70, 70, 100, 100, 90, 100, 90, 110], 2)
+    row3 = ttk.Frame(win)
+    row3.pack(fill="both", expand=True, padx=4)
+    _, monitor["platz"] = box(row3, "Platzierungen", ["Platzierung", "Variante", "Impressions", "Klicks", "CTR", "Adds"],
+                              [150, 70, 90, 70, 70, 60], 7, side="left")
+    _, monitor["events"] = box(row3, "Letzte Ereignisse", ["Zeit", "Variante", "Typ", "Platzierung", "Produkt",
                                                             "Wert", "Kunde"],
-                               [140, 60, 80, 90, 70, 70, 80], 9, side="left")
+                               [140, 60, 80, 110, 70, 70, 80], 7, side="left")
     refresh_monitor()
 
 
-PLATZIERUNGEN = {"home": "Startseite", "bundle": "Bundle (Produkt)", "product": "Auch gekauft (Produkt)",
-                 "cart": "Complete the look", "addon": "Gratis-Versand-Add-on"}
+PLATZIERUNGEN = {"home": "Startseite", "bundle": "Zusammen gekauft (Produkt)", "product": "Auch gekauft (Produkt)",
+                 "cart": "Warenkorb (Top 5)", "addon": "Gratis-Versand-Add-on (entfernt)"}
 
 
 def refresh_monitor():
+    if monitor.get("chart"):
+        zeichne_tradeoff(*monitor["chart"])  # aktuelles λ hervorheben
     with db() as con:
         ev = pd.read_sql("SELECT * FROM events", con)
         orders = pd.read_sql("SELECT * FROM orders", con)
@@ -554,7 +878,7 @@ def refresh_monitor():
                                  f"{orders['order_id'].nunique()} Bestellungen")
     rec = ev["placement"].notna()
     attach = orders.groupby("order_id").agg(variant=("variant", "first"), rec=("placement", lambda x: x.notna().any()))
-    for v, name in [("A", "A – Bestseller"), ("B", "B – Engine")]:
+    for v, name in [("A", "A – Top-Seller (Baseline)"), ("B", "B – KI-System")]:
         e = ev[ev["variant"] == v]
         imp = e.loc[e["type"] == "impression", "value"].sum()
         klicks = (e["type"] == "click").sum()

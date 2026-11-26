@@ -165,12 +165,12 @@
         <div class="section-head">
           <p class="eyebrow">Behind the seams</p>
           <h2>The rhythm of the year</h2>
-          <p class="sub">Monthly net sales across all stores, in USD. December and every sale launch shows up loud and clear.</p>
+          <p class="sub">Pieces sold per month across all stores. December and every sale launch shows up loud and clear.</p>
         </div>
         <div class="insight-grid">
           <figure class="chart-card">
             <figcaption>
-              <span class="chart-title">Net sales per month</span>
+              <span class="chart-title">Pieces sold per month</span>
               <span class="chart-meta" id="chartMeta"></span>
             </figcaption>
             <div class="chart" id="monthChart"></div>
@@ -190,7 +190,7 @@
         <div class="section-head">
           <p class="eyebrow">Visit us</p>
           <h2>35 stores, 7 countries</h2>
-          <p class="sub">Dot size shows each store's net sales. Hover a dot or pick a country.</p>
+          <p class="sub">Dot size shows how many pieces each store has sold. Hover a dot or pick a country.</p>
         </div>
         <div class="map-card">
           <div class="map" id="map"></div>
@@ -219,7 +219,7 @@
     <div class="wrap footer-grid">
       <div>
         <a href="#top" class="logo">GLOBAL<span>·</span>FASHION</a>
-        <p class="muted">A university project built on the Global Fashion Retail dataset. Figures are net of returns and converted to USD.</p>
+        <p class="muted">A university project built on the synthetic Global Fashion Retail dataset — not a real shop. Figures are net of returns.</p>
       </div>
       <div>
         <h4>Shop</h4>
@@ -232,6 +232,7 @@
         <a href="#stores">Stores</a>
         <a href="#sale">Sale calendar</a>
         <a href="#insights">Insights</a>
+        <a href="#privacy" data-privacy>Privacy settings</a>
       </div>
       <div>
         <h4>Countries</h4>
@@ -263,6 +264,26 @@
 
   <!-- ACCOUNT -->
   <dialog class="modal account-modal" id="accountModal" aria-label="Your account"></dialog>
+
+  <!-- NOTICE before entering: university project, not a real shop -->
+  <dialog class="modal account-modal demo-notice" id="demoNotice" aria-labelledby="demoNoticeTitle">
+    <div class="account-body">
+      <p class="eyebrow" style="margin:0">Please note</p>
+      <h3 id="demoNoticeTitle">This is a university project, not a real shop.</h3>
+      <p>Global Fashion is a demo built for the module “KI &amp; Management” at NORDAKADEMIE. Products, prices, stores
+        and customers come from a synthetic dataset (Global Fashion Retail Sales, Kaggle).</p>
+      <ul class="notice-list">
+        <li>Nothing can be bought — no payment is taken and nothing will be delivered.</li>
+        <li>Please don't enter real personal data, such as your real email address.</li>
+        <li>Recommendations are produced by a student prototype of an AI recommendation system.</li>
+      </ul>
+      <button class="btn btn-dark" id="demoNoticeOk">I understand — enter the demo shop</button>
+    </div>
+  </dialog>
+
+  <!-- PRIVACY: consent for tracking (§ 25 TDDDG), objection to personalisation (Art. 21 GDPR) -->
+  <dialog class="modal account-modal" id="privacyModal" aria-label="Privacy settings"></dialog>
+  <div class="consent-bar" id="consentBar" role="region" aria-label="Privacy notice" hidden></div>
 
   <div class="toast" id="toast" hidden></div>
 

@@ -1,16 +1,24 @@
-"""Cross-Selling-Engine nach Vorgehensweise(Claude).txt.
+"""Profitorientierte Cross-Selling-Engine nach Projektplan und KI-Business-Canvas (Artefakt 1).
 
 1. Kandidaten aus mehreren Quellen (Unterkategorie-Regeln, Item-to-Item-CF über Kundenhistorien,
-   Markov-Kette der Unterkategorien, Content-Ähnlichkeit, Segment-Bestseller per Naive Bayes, Kampagnen)
-2. Ranking mit einem gelernten Modell (logistische Regression in numpy)
-3. Geschäftsregeln (Komplemente statt Substitute, nichts doppelt, Größe, Retouren, Vielfalt)
-4. Offline-Evaluation mit Zeit-Split gegen Bestseller-Baseline
+   Markov-Kette der Unterkategorien, Content-Ähnlichkeit, Segment-Bestseller, Kampagnen,
+   Kinder-Regel, Push-Liste des Category Managements)
+2. Relevanz = Kaufwahrscheinlichkeit aus einer logistischen Regression (numpy)
+3. Retourenwahrscheinlichkeit je Artikel aus einer zweiten logistischen Regression
+   (Klassengewichtung, anschließend Platt-Kalibrierung)
+4. Score = Relevanz × (1 − Retourenwahrscheinlichkeit) × Deckungsbeitrag^λ
+   λ = 0: reine Relevanz, λ = 1: erwarteter Deckungsbeitrag. Warenkörbe mit negativem DB → λ maximal.
+5. Feste Regeln, die das Modell nicht übersteuern kann (schon gekauft, Sperrliste, Größe),
+   dazu Komplemente statt Substitute, nur positiver DB, Vielfalt
+6. Offline-Evaluation mit Zeit-Split gegen Top-Seller- und Apriori-Baseline, Top 5
 
+Annahme: unbegrenzter Bestand, Lieferfenster werden nicht betrachtet.
 Einmalig bauen und evaluieren:  python empfehlungen.py
 """
 import json
 import os
 import re
+import sys
 import numpy as np
 import pandas as pd
 from kunden import lade_kaeufe, lade_kunden
@@ -27,14 +35,37 @@ TEST_CUTOFF = pd.Timestamp("2025-02-01")    # Test: 2025
 LABEL_TAGE = 30
 POP_TAGE = 90
 CF_TOP, CONTENT_TOP = 50, 30
+TOPSELLER_TAGE = 30           # Baseline: Top-Seller nach Absatz der letzten 30 Tage
 MAX_PRO_SUB = 2               # Vielfalt: höchstens 2 Empfehlungen je Unterkategorie
-RETOUREN_QUANTIL = 0.95       # Produkte über diesem Quantil der Retourenquote werden nicht empfohlen
+TOP_N = 5                     # Output je Warenkorb bzw. Produktseite
 GRATIS_VERSAND = 75.0         # Versandkostenfrei ab diesem Warenkorbwert (USD)
-BUNDLE_RABATT = 0.10
 
-FEATURES = ["cf", "subregel", "sequenz", "content", "profil", "popularitaet", "preis", "marge",
-            "rabatt", "retouren", "groesse", "kategorie_anteil", "sub_anteil"]
-QUELLEN = ["CF", "Sub-Regel", "Sequenz", "Content", "Segment", "Bestseller", "Kampagne"]
+# Profitgewichtung: vom Category Management gesetzt, nach oben begrenzt und offengelegt
+LAMBDA_STANDARD = 0.25  # bester Kompromiss in der Trade-off-Kurve der Offline-Evaluation
+LAMBDA_MAX = 1.0
+LAMBDAS = [0.0, 0.25, 0.5, 0.75, 1.0]  # für die Trade-off-Kurve
+PUSH_PLAETZE = 1                        # so viele Plätze je Liste dürfen Push-Artikel belegen
+
+# Merkmale der Relevanz (Kaufwahrscheinlichkeit). Marge und Retouren stecken direkt im Score.
+FEATURES = ["cf", "subregel", "sequenz", "content", "profil", "popularitaet", "preis",
+            "rabatt", "groesse", "kategorie_anteil", "sub_anteil"]
+QUELLEN = ["CF", "Sub-Regel", "Sequenz", "Content", "Segment", "Bestseller", "Kampagne", "Kinder", "Push"]
+HARTE_REGELN = ("schon gekauft / im Warenkorb", "Sperrliste", "Größe nicht verfügbar")
+DB_KLASSEN = ("niedrig", "mittel", "hoch")
+
+# Begründungen (intern Deutsch, auf der Website Englisch); Kunden sehen keine wirtschaftlichen Details
+ERKLAERBAR = ["cf", "subregel", "sequenz", "content", "profil", "popularitaet", "rabatt"]
+GRUENDE = {
+    "cf": ("Kunden mit ähnlichen Käufen kauften auch", "Customers with similar purchases also bought this"),
+    "subregel": ("Oft zusammen gekauft mit {sub}", "Often bought with {sub}"),
+    "sequenz": ("Wird oft als Nächstes gekauft", "Often bought next"),
+    "content": ("Ähnlicher Stil", "Similar in style"),
+    "profil": ("Beliebt bei ähnlichen Kunden", "Popular with customers like you"),
+    "popularitaet": ("Aktueller Bestseller", "Bestseller right now"),
+    "rabatt": ("Gerade im Sale", "On sale right now"),
+    "kinder": ("Kinderartikel gekauft → Kinderkleidung", "Because you've shopped for kids"),
+    "push": ("Push-Liste (Category Management)", "Featured pick"),
+}
 
 
 def cache(name):
@@ -239,35 +270,114 @@ def baue_artefakte(bis, kaeufe, kunden, produkte):
 
 # ---------------------------------------------------------------- Ranking-Modell
 
+def sigmoid(z):
+    return 1 / (1 + np.exp(-np.clip(z, -35, 35)))
+
+
+def logit_fit(X, y, gewicht=None, l2=1.0, iterationen=15):
+    """Logistische Regression (Newton-Verfahren, L2) auf standardisierten Merkmalen, optional gewichtet."""
+    mean, std = X.mean(0), X.std(0) + 1e-9
+    Z = np.hstack([(X - mean) / std, np.ones((len(X), 1))])
+    s = np.ones(len(X)) if gewicht is None else gewicht
+    w = np.zeros(Z.shape[1])
+    reg = np.r_[np.ones(len(w) - 1), 0]
+    for _ in range(iterationen):
+        p = sigmoid(Z @ w)
+        grad = Z.T @ (s * (p - y)) + l2 * reg * w
+        H = (Z * (s * p * (1 - p))[:, None]).T @ Z + l2 * np.diag(reg)
+        w -= np.linalg.solve(H, grad)
+    return {"mean": mean.tolist(), "std": std.tolist(), "w": w[:-1].tolist(), "b": float(w[-1])}
+
+
+def logit(g, X):
+    return ((X - g["mean"]) / g["std"]) @ g["w"] + g["b"]
+
+
 class Ranker:
-    """Logistische Regression (Newton-Verfahren, L2) auf standardisierten Merkmalen."""
+    """Relevanz: Wahrscheinlichkeit, dass der Kunde den Kandidaten in den nächsten 30 Tagen kauft."""
 
     def __init__(self, gewichte=None):
         self.g = gewichte
 
-    def fit(self, X, y, l2=1.0, iterationen=15):
-        mean, std = X.mean(0), X.std(0) + 1e-9
-        Z = np.hstack([(X - mean) / std, np.ones((len(X), 1))])
-        w = np.zeros(Z.shape[1])
-        for _ in range(iterationen):
-            p = 1 / (1 + np.exp(-Z @ w))
-            grad = Z.T @ (p - y) + l2 * np.r_[w[:-1], 0]
-            H = (Z * (p * (1 - p))[:, None]).T @ Z + l2 * np.diag(np.r_[np.ones(len(w) - 1), 0])
-            w -= np.linalg.solve(H, grad)
-        self.g = {"mean": mean.tolist(), "std": std.tolist(), "w": w[:-1].tolist(), "b": float(w[-1]),
-                  "features": FEATURES}
+    def fit(self, X, y):
+        self.g = {**logit_fit(X, y), "features": FEATURES}
         return self
 
     def score(self, X):
-        g = self.g
-        return 1 / (1 + np.exp(-(((X - g["mean"]) / g["std"]) @ g["w"] + g["b"])))
+        return sigmoid(logit(self.g, X))
 
     def speichern(self, path):
         json.dump(self.g, open(path, "w"), indent=2)
 
     @classmethod
     def laden(cls, path):
-        return cls(json.load(open(path)))
+        g = json.load(open(path))
+        return cls(g) if g.get("features") == FEATURES else None  # altes Modell mit anderen Merkmalen
+
+
+class RetourenModell:
+    """Retourenwahrscheinlichkeit je Artikel: logistische Regression auf Unterkategorie, Preis und Rabatt.
+    Retouren sind selten (≈ 5 %), deshalb Klassengewichtung im Training und Platt-Kalibrierung danach
+    (King & Zeng 2001)."""
+
+    def __init__(self, g=None):
+        self.g = g
+
+    def matrix(self, keys, preis, rabatt):
+        onehot = (np.asarray(keys)[:, None] == np.array(self.g["keys"])[None, :]).astype(float)
+        return np.column_stack([onehot, np.log(np.maximum(preis, 1)), rabatt])
+
+    def fit(self, keys, preis, rabatt, y, seed=3):
+        self.g = {"keys": sorted(set(keys))}
+        X = self.matrix(keys, preis, rabatt)
+        rng = np.random.default_rng(seed)
+        kal = rng.random(len(y)) < 1 / 3  # ein Drittel nur für die Kalibrierung
+        y_tr = y[~kal]
+        gewicht = np.where(y_tr == 1, 0.5 / y_tr.mean(), 0.5 / (1 - y_tr.mean()))
+        self.g.update(logit_fit(X[~kal], y_tr, gewicht))
+        z = logit(self.g, X[kal])[:, None]
+        platt = logit_fit(z, y[kal].astype(float), l2=1e-3)
+        self.g["platt"] = platt
+        p = self.wahrscheinlichkeit(X[kal])
+        self.g["guete"] = {"zeilen": int(len(y)), "retourenquote": float(y.mean()),
+                           "mittel_vorhersage": float(p.mean()), "min": float(p.min()), "max": float(p.max())}
+        return self
+
+    def wahrscheinlichkeit(self, X):
+        z = logit(self.g, X)[:, None]
+        return sigmoid(logit(self.g["platt"], z))
+
+    def vorhersage(self, keys, preis, rabatt):
+        return self.wahrscheinlichkeit(self.matrix(keys, preis, rabatt))
+
+    def speichern(self, path):
+        json.dump(self.g, open(path, "w", encoding="utf-8"), indent=2, ensure_ascii=False)
+
+    @classmethod
+    def laden(cls, path):
+        return cls(json.load(open(path, encoding="utf-8"))) if os.path.exists(path) else None
+
+
+def trainiere_retourenmodell(bis=TRAIN_CUTOFF, n=600_000):
+    """Label: Verkaufszeile, zu der derselbe Kunde dasselbe Produkt in derselben Größe später zurückgab."""
+    produkte = lade_produkte()
+    t = pd.read_csv(os.path.join(DATA, "transactions.csv"),
+                    usecols=["Customer ID", "Product ID", "Size", "Unit Price", "Currency", "Discount",
+                             "Date", "Transaction Type"], parse_dates=["Date"])
+    t = t[t["Date"] < bis]
+    key = ["Customer ID", "Product ID", "Size"]
+    sales = t[t["Transaction Type"] == "Sale"].reset_index(drop=True)
+    rets = t.loc[t["Transaction Type"] == "Return", key + ["Date"]].rename(columns={"Date": "Rueckgabe"})
+    m = sales.reset_index().merge(rets, on=key)
+    y = np.zeros(len(sales))
+    y[m.loc[m["Rueckgabe"] >= m["Date"].dt.normalize(), "index"].unique()] = 1
+    idx = np.random.default_rng(5).choice(len(sales), min(n, len(sales)), replace=False)
+    s = sales.iloc[idx]
+    modell = RetourenModell().fit(produkte["key"].reindex(s["Product ID"]).to_numpy(),
+                                  (s["Unit Price"] * s["Currency"].map(FX_USD)).to_numpy(),
+                                  s["Discount"].to_numpy(), y[idx])
+    modell.speichern(cache("retouren.json"))
+    return modell
 
 
 # ---------------------------------------------------------------- Engine
@@ -290,16 +400,33 @@ class Engine:
         self.N = p.index.max() + 1
         dense = lambda s, fill=0: np.r_[fill, s.reindex(range(1, self.N)).to_numpy()]
         self.price = dense(p["price"], 1.0).astype(float)
-        self.marge = dense((p["price"] - p["cost"]) / p["price"]).astype(float)
+        self.cost = dense(p["cost"]).astype(float)
         self.cat_codes = {c: i for i, c in enumerate(sorted(p["cat"].unique()))}
         self.prod_cat = dense(p["cat"].map(self.cat_codes), -1).astype(int)
         self.prod_sub = self.art["prod_sub"]
         self.n_sub = len(self.art["sub_codes"])
         self.sub_names = {i: k for k, i in self.art["sub_codes"].items()}
         self.pop = self.art["pop"]
-        self.ret = self.art["ret"]
-        self.ret_max = np.quantile(self.ret[1:], RETOUREN_QUANTIL)
+        self.ret = self.art["ret"]  # historische Retourenquote (nur zur Anzeige)
         self.rabatt = np.r_[0, rabatte_am(datum or bis, p, lade_rabatte())]
+
+        # Deckungsbeitrag je Stück zum aktuellen Verkaufspreis (nach laufender Rabattaktion)
+        self.db = self.price * (1 - self.rabatt) - self.cost
+        self.db[0] = 0
+        db_liste = (self.price - self.cost)[1:]
+        self.db_grenzen = np.quantile(db_liste, [1 / 3, 2 / 3])  # Klassen niedrig / mittel / hoch
+        self.db_ref = float(np.median(db_liste))
+
+        # Retourenwahrscheinlichkeit je Produkt aus dem Retourenmodell (sonst historische Quote)
+        modell = RetourenModell.laden(cache("retouren.json"))
+        self.retourenmodell = modell
+        self.p_ret = self.ret.astype(float).copy()
+        if modell:
+            keys = p["key"].reindex(range(1, self.N)).fillna("").to_numpy()
+            self.p_ret[1:] = modell.vorhersage(keys, self.price[1:], self.rabatt[1:])
+
+        # Steuerung durch das Category Management (λ, Sperr- und Push-Liste)
+        self.lam, self.sperre, self.push = LAMBDA_STANDARD, set(), set()
         self.size_has = {}
         for pid, sizes in p["sizes"].items():
             for s in sizes:
@@ -312,6 +439,9 @@ class Engine:
         self.h_prod = sales["Product ID"].to_numpy()
         self.h_date = sales["Date"].to_numpy()
         self.h_size = sales["Size"].astype(str).to_numpy()
+        recent = self.h_date >= np.datetime64(bis - pd.Timedelta(days=TOPSELLER_TAGE))
+        self.pop30 = np.bincount(self.h_prod[recent], minlength=self.N).astype(float)
+        self.kinder_code = self.cat_codes.get("Children")
 
         nb = self.art["nb"]
         self.nb_n = nb["n"].to_numpy()
@@ -330,7 +460,7 @@ class Engine:
         """Kontext für Merkmale: Historie des Kunden und/oder Session-Artikel (Produktseite, Warenkorb).
         extra: zusätzliche Käufe aus dem Web-Shop [(product_id, size, timestamp)]."""
         ctx = {"customer": customer_id, "segment": segment or {}, "sizes": {}, "gekauft": set(),
-               "items": [], "last": [], "tage_seit_kauf": None}
+               "items": [], "last": [], "tage_seit_kauf": None, "kinder": False}
         if customer_id is not None:
             prod, date, size = self.historie(customer_id)
             if extra:
@@ -340,6 +470,8 @@ class Engine:
                 order = np.argsort(date, kind="stable")
                 prod, date, size = prod[order], date[order], size[order]
             ctx["gekauft"] = set(prod.tolist())
+            # Regel aus dem Projektplan: wer Kinderartikel gekauft hat, bekommt Kinderkleidung als Kandidaten
+            ctx["kinder"] = bool(len(prod)) and bool((self.prod_cat[prod.astype(int)] == self.kinder_code).any())
             if len(prod):
                 ctx["last"] = prod[date == date.max()].tolist()
                 ctx["items"] = list(dict.fromkeys(prod[::-1].tolist()))[:30]
@@ -375,6 +507,14 @@ class Engine:
         p = np.exp(log_p - log_p.max())
         return p / p.sum()
 
+    def groessen(self, ctx):
+        """1 = übliche Größe des Kunden verfügbar, 0 = nicht verfügbar, 0.5 = Größe unbekannt."""
+        g = np.full(self.N, 0.5)
+        for c, s in ctx["sizes"].items():
+            has = self.size_has.get(s, np.zeros(self.N, bool))
+            g[self.prod_cat == c] = has[self.prod_cat == c].astype(float)
+        return g
+
     def merkmale(self, ctx):
         items = np.array(ctx["items"], dtype=int)
         last = np.array(ctx["last"], dtype=int)
@@ -390,7 +530,12 @@ class Engine:
             np.maximum.at(ct, nb[indptr[i]:indptr[i + 1]], w[indptr[i]:indptr[i + 1]])
         F["content"] = ct
         subs = np.unique(self.prod_sub[items]) if len(items) else np.array([], int)
-        sub_lift = np.log(self.art["sub_lift"][subs].max(0)) if len(subs) else np.zeros(self.n_sub)
+        if len(subs):
+            lifts = self.art["sub_lift"][subs]
+            sub_lift = np.log(lifts.max(0))
+            ctx["_regel_von"] = subs[lifts.argmax(0)]  # aus welcher Unterkategorie die stärkste Regel kommt
+        else:
+            sub_lift = np.zeros(self.n_sub)
         F["subregel"] = sub_lift[self.prod_sub].clip(0)
         last_subs = np.unique(self.prod_sub[last]) if len(last) else np.array([], int)
         seq = self.art["markov"][last_subs].mean(0) if len(last_subs) else np.zeros(self.n_sub)
@@ -404,14 +549,8 @@ class Engine:
             F["profil"] = np.zeros(self.N)
         F["popularitaet"] = np.log1p(self.pop)
         F["preis"] = np.log(self.price)
-        F["marge"] = self.marge
         F["rabatt"] = self.rabatt
-        F["retouren"] = self.ret
-        g = np.full(self.N, 0.5)
-        for c, s in ctx["sizes"].items():
-            has = self.size_has.get(s, np.zeros(self.N, bool))
-            g[self.prod_cat == c] = has[self.prod_cat == c].astype(float)
-        F["groesse"] = g
+        F["groesse"] = self.groessen(ctx)
         basis = items if len(items) else np.array([], int)
         cat_share = np.bincount(self.prod_cat[basis], minlength=len(self.cat_codes)) / max(len(basis), 1)
         sub_share = np.bincount(self.prod_sub[basis], minlength=self.n_sub) / max(len(basis), 1)
@@ -444,87 +583,227 @@ class Engine:
         else:
             cats = np.unique(self.prod_cat[np.array(ctx["items"], int)])
             top(pop * np.isin(self.prod_cat, cats), 40, 5)
+        if ctx.get("kinder"):
+            top(pop * (self.prod_cat == self.kinder_code), 40, 7)
+        push = [i for i in self.push if 0 < i < self.N]
+        quellen[push] |= 1 << 8
         ids = np.flatnonzero(quellen)
         return ids, quellen[ids]
 
-    # ---------- 2. Ranking und 3. Geschäftsregeln
+    # ---------- 2. Relevanz, Wirtschaftlichkeit, Begründung
 
-    def empfehlen(self, ctx, platzierung="home", n=8, budget=None, subs=None):
-        """Komplette Pipeline. Liefert alle Kandidaten mit Merkmalen, Score und Status."""
-        F = self.merkmale(ctx)
+    def relevanz(self, X):
+        if self.ranker:
+            return self.ranker.score(X)
+        r = X[:, FEATURES.index("cf")] + X[:, FEATURES.index("popularitaet")]  # nur vor dem ersten Training
+        return r / max(r.max(), 1e-9) * 0.01
+
+    def wirtschaft(self, df):
+        """Retourenwahrscheinlichkeit, Deckungsbeitrag, DB-Klasse und erwarteter DB je Zeile."""
+        ids = df.index.to_numpy()
+        df["p_retoure"] = self.p_ret[ids]
+        df["db"] = self.db[ids]
+        df["db_klasse"] = np.array(DB_KLASSEN)[np.digitize(self.db[ids], self.db_grenzen)]
+        df["erw_db"] = df["relevanz"] * (1 - df["p_retoure"]) * df["db"]
+        return df
+
+    def kennzahlen(self, ctx, ids, F=None):
+        """Relevanz und Wirtschaftlichkeit für eine beliebige Liste (z. B. die Baselines)."""
+        ids = np.asarray(ids, dtype=int)
+        F = self.merkmale(ctx) if F is None else F
+        df = pd.DataFrame(index=ids)
+        df["relevanz"] = self.relevanz(np.column_stack([F[f][ids] for f in FEATURES]))
+        return self.wirtschaft(df)
+
+    def begruendung(self, X, quellen, ids, ctx):
+        """Begründung je Empfehlung: das Merkmal, das den Kandidaten am stärksten von den anderen abhebt
+        (Gewicht × Abstand zum Median der Kandidaten). Popularität dominiert das Modell fast überall und
+        wird deshalb nur genannt, wenn kein spezifischeres Signal positiv beiträgt. Push- und Kinder-Regel
+        haben Vorrang."""
+        if not len(ids):
+            return [], []
+        if self.ranker:
+            g = self.ranker.g
+            spalten = [FEATURES.index(f) for f in ERKLAERBAR]
+            Z = ((X - g["mean"]) / g["std"])[:, spalten]
+            beitrag = (Z - np.median(Z, 0)) * np.array(g["w"])[spalten]
+            beitrag[:, ERKLAERBAR.index("popularitaet")] = -np.inf
+            best = np.array(ERKLAERBAR, dtype=object)[beitrag.argmax(1)]
+            best[beitrag.max(1) <= 0] = "popularitaet"
+        else:
+            best = np.full(len(ids), "popularitaet", dtype=object)
+        regel_von = ctx.get("_regel_von")
+        de, en = [], []
+        for pid, b, q in zip(ids, best, quellen):
+            if q >> 8 & 1:
+                b = "push"
+            elif q >> 7 & 1 and self.prod_cat[pid] == self.kinder_code:
+                b = "kinder"
+            elif b == "subregel" and regel_von is None:
+                b = "popularitaet"
+            t_de, t_en = GRUENDE[b]
+            if b == "subregel":
+                sub = self.sub_names[regel_von[self.prod_sub[pid]]].split(" · ")[-1]
+                t_de, t_en = t_de.format(sub=sub), t_en.format(sub=sub.lower())
+            de.append(t_de)
+            en.append(t_en)
+        return de, en
+
+    # ---------- 3. Regeln
+
+    def erlaubt(self, ctx, groesse=None):
+        """Feste Regeln als Maske über alle Produkte; gelten für KI und Baselines gleichermaßen."""
+        ok = np.ones(self.N, bool)
+        ok[0] = False
+        ok[list(ctx["gekauft"] | set(ctx.get("session", [])))] = False
+        ok[[i for i in self.sperre if 0 < i < self.N]] = False
+        ok &= (self.groessen(ctx) if groesse is None else groesse) != 0
+        return ok
+
+    def verstoesse(self, ctx, ids):
+        return int((~self.erlaubt(ctx)[np.asarray(ids, dtype=int)]).sum()) if len(ids) else 0
+
+    def regeln(self, ctx, ids, groesse):
+        status = np.full(len(ids), "ok", dtype=object)
+
+        def setze(maske, text):
+            status[(status == "ok") & maske] = text
+
+        session = ctx.get("session") or []
+        setze(np.isin(ids, list(ctx["gekauft"] | set(session))), HARTE_REGELN[0])
+        setze(np.isin(ids, list(self.sperre)), HARTE_REGELN[1])
+        setze(groesse == 0, HARTE_REGELN[2])
+        if session:
+            setze(np.isin(self.prod_sub[ids], self.prod_sub[session]), "Substitut (gleiche Unterkategorie)")
+        setze(self.db[ids] <= 0, "negativer Deckungsbeitrag")
+        return status
+
+    def lambda_fuer(self, ctx):
+        """λ des Category Managements; Warenkörbe mit negativem DB bekommen die maximale Profitgewichtung."""
+        session = ctx.get("session") or []
+        korb_db = float(self.db[session].sum()) if session else None
+        if korb_db is not None and korb_db < 0:
+            return LAMBDA_MAX, korb_db
+        return min(max(self.lam, 0.0), LAMBDA_MAX), korb_db
+
+    def steuerung(self, lam=None, sperre=None, push=None):
+        if lam is not None:
+            self.lam = min(max(float(lam), 0.0), LAMBDA_MAX)
+        if sperre is not None:
+            self.sperre = set(sperre)
+        if push is not None:
+            self.push = set(push)
+
+    # ---------- Pipeline
+
+    def bewerten(self, ctx, platzierung="home", subs=None, F=None):
+        """Kandidaten mit Relevanz, Retourenwahrscheinlichkeit, DB, Begründung und Regelstatus."""
+        F = self.merkmale(ctx) if F is None else F
         ids, quellen = self.kandidaten(F, ctx, platzierung)
         if subs is not None:
             keep = np.isin(self.prod_sub[ids], list(subs))
             ids, quellen = ids[keep], quellen[keep]
         X = np.column_stack([F[f][ids] for f in FEATURES])
-        score = self.ranker.score(X) if self.ranker else X[:, FEATURES.index("cf")] + X[:, FEATURES.index("popularitaet")]
         df = pd.DataFrame(X, columns=FEATURES, index=ids)
-        df["score"] = score
+        df["relevanz"] = self.relevanz(X)
+        self.wirtschaft(df)
         df["quellen"] = [", ".join(q for b, q in enumerate(QUELLEN) if m >> b & 1) for m in quellen]
+        df["grund_de"], df["grund_en"] = self.begruendung(X, quellen, ids, ctx)
+        df["push"] = (quellen >> 8 & 1).astype(bool)
+        df["status"] = self.regeln(ctx, ids, F["groesse"][ids])
+        return df
 
-        status = pd.Series("ok", index=ids)
-        session_subs = set(self.prod_sub[ctx.get("session", [])].tolist())
-        status[np.isin(ids, list(ctx["gekauft"] | set(ctx.get("session", []))))] = "schon gekauft / im Warenkorb"
-        if session_subs:
-            status[(status == "ok") & np.isin(self.prod_sub[ids], list(session_subs))] = "Substitut (gleiche Unterkategorie)"
-        status[(status == "ok") & (df["groesse"].to_numpy() == 0)] = "Größe nicht verfügbar"
-        status[(status == "ok") & (self.ret[ids] > self.ret_max)] = "hohe Retourenquote"
-        if budget is not None:
-            status[(status == "ok") & (self.price[ids] > budget)] = "zu teuer für Gratis-Versand-Lücke"
-        df["status"] = status
+    def auswaehlen(self, df, n, lam):
+        """Score = Relevanz × (1 − P(Retoure)) × (DB / Median-DB)^λ, dann Vielfalt und Top n.
+        Push-Artikel, die alle Regeln erfüllen, bekommen höchstens PUSH_PLAETZE der n Plätze."""
+        df = df.copy()
+        faktor = (np.maximum(df["db"].to_numpy(), 0.01) / self.db_ref) ** lam
+        df["score"] = df["relevanz"] * (1 - df["p_retoure"]) * faktor
         df = df.sort_values("score", ascending=False)
-
+        status = df["status"].to_numpy().copy()
+        subs = self.prod_sub[df.index.to_numpy()]
         je_sub, gewaehlt = {}, 0
-        for pid in df.index[df["status"] == "ok"]:
-            s = self.prod_sub[pid]
-            if je_sub.get(s, 0) >= MAX_PRO_SUB:
-                df.at[pid, "status"] = "Vielfalt (max. 2 je Unterkategorie)"
-            elif gewaehlt < n:
-                je_sub[s] = je_sub.get(s, 0) + 1
-                gewaehlt += 1
-                df.at[pid, "status"] = "empfohlen"
+        for i in np.flatnonzero(status == "ok"):
+            if gewaehlt >= n:
+                break
+            if je_sub.get(subs[i], 0) >= MAX_PRO_SUB:
+                status[i] = "Vielfalt (max. 2 je Unterkategorie)"
             else:
-                df.at[pid, "status"] = "Reserve"
-        df["rang"] = np.where(df["status"] == "empfohlen", (df["status"] == "empfohlen").cumsum(), 0)
+                je_sub[subs[i]] = je_sub.get(subs[i], 0) + 1
+                gewaehlt += 1
+                status[i] = "empfohlen"
+        status[status == "ok"] = "Reserve"
+        push = df["push"].to_numpy()
+        offen = max(PUSH_PLAETZE - int((push & (status == "empfohlen")).sum()), 0)
+        for i in np.flatnonzero(push & (status == "Reserve"))[:offen]:
+            gewaehlt = np.flatnonzero((status == "empfohlen") & ~push)
+            if not len(gewaehlt):
+                break
+            status[gewaehlt[-1]] = "Reserve (Platz für Push-Artikel)"
+            status[i] = "empfohlen"
+        df["status"] = status
+        df["rang"] = np.where(status == "empfohlen", np.cumsum(status == "empfohlen"), 0)
+        return df
+
+    def empfehlen(self, ctx, platzierung="home", n=8, subs=None, lam=None):
+        """Komplette Pipeline. Liefert alle Kandidaten mit Merkmalen, Score, Begründung und Status."""
+        df = self.bewerten(ctx, platzierung, subs)
+        lam_eff, korb_db = self.lambda_fuer(ctx)
+        if lam is not None:
+            lam_eff = lam
+        df = self.auswaehlen(df, n, lam_eff)
+        df.attrs.update(lam=lam_eff, korb_db=korb_db, negativer_korb=korb_db is not None and korb_db < 0)
         return df
 
     def top(self, df):
         return df.index[df["status"] == "empfohlen"].tolist()
 
+    # ---------- Baselines (gleiche feste Regeln wie die KI)
+
+    def baseline_topseller(self, ctx, n=TOP_N):
+        """Statische Top-Seller-Liste nach Absatz der letzten 30 Tage, für alle Warenkörbe gleich."""
+        score = np.where(self.erlaubt(ctx), self.pop30, 0)
+        return [int(i) for i in np.argsort(-score)[:n] if score[i] > 0]
+
+    def baseline_apriori(self, ctx, n=TOP_N):
+        """Apriori: Unterkategorien mit der höchsten Confidence zu den Artikeln im Kontext,
+        je Unterkategorie der meistverkaufte Artikel."""
+        items = np.array(ctx["items"], dtype=int)
+        if not len(items):
+            return self.baseline_topseller(ctx, n)
+        subs = np.unique(self.prod_sub[items])
+        conf = self.art["sub_conf"][subs].max(0)
+        conf[subs] = 0
+        score = np.where(self.erlaubt(ctx), self.pop30, 0)
+        out = []
+        for s in np.argsort(-conf):
+            if len(out) >= n or conf[s] <= 0:
+                break
+            cand = np.flatnonzero((self.prod_sub == s) & (score > 0))
+            if len(cand):
+                out.append(int(cand[score[cand].argmax()]))
+        if len(out) < n:
+            out += [i for i in self.baseline_topseller(ctx, 2 * n) if i not in out][:n - len(out)]
+        return out
+
     # ---------- Platzierungen
 
-    def fuer_produkt(self, product_id, customer_id=None, n=4, extra=None):
+    def fuer_produkt(self, product_id, customer_id=None, n=TOP_N, extra=None):
         ctx = self.kontext(customer_id, items=[product_id], extra=extra)
         return self.empfehlen(ctx, "produkt", n)
 
-    def fuer_warenkorb(self, items, customer_id=None, n=4, extra=None):
+    def fuer_warenkorb(self, items, customer_id=None, n=TOP_N, extra=None):
         ctx = self.kontext(customer_id, items=items, extra=extra)
         return self.empfehlen(ctx, "warenkorb", n)
-
-    def addons(self, items, budget, customer_id=None, n=4, extra=None):
-        ctx = self.kontext(customer_id, items=items, extra=extra)
-        return self.empfehlen(ctx, "warenkorb", n, budget=budget)
 
     def fuer_kunde(self, customer_id, n=12, extra=None):
         return self.empfehlen(self.kontext(customer_id, extra=extra), "home", n)
 
     def fuer_segment(self, segment, n=12):
         p = self.nb_profil({k: v for k, v in segment.items() if v})
-        p[self.ret > self.ret_max] = 0
+        p[[i for i in self.sperre if 0 < i < self.N]] = 0
+        p[self.db <= 0] = 0
         return np.argsort(-p)[:n].tolist(), p
-
-    def bestseller(self, n=12, ausser=(), budget=None, kategorien=None, ohne_subs=()):
-        score = self.pop.copy()
-        score[0] = 0
-        score[list(ausser)] = 0
-        score[self.ret > self.ret_max] = 0
-        if budget is not None:
-            score[self.price > budget] = 0
-        if kategorien is not None:
-            score[~np.isin(self.prod_cat, list(kategorien))] = 0
-        if ohne_subs:
-            score[np.isin(self.prod_sub, list(ohne_subs))] = 0
-        return [int(i) for i in np.argsort(-score)[:n] if score[i] > 0]
 
     def follow_up_email(self, customer_id, extra=None, n=4):
         """Sequenzmodell: wahrscheinlichste nächste Unterkategorien nach dem letzten Kauf."""
@@ -586,47 +865,63 @@ def trainiere_ranker(kaeufe, kunden, n_kunden=8000):
     return ranker
 
 
-def evaluiere(kaeufe, kunden, ranker, n_kunden=5000, k=10):
-    """Offline-Evaluation auf 2025: Recall@k, NDCG@k, Hit-Rate, Abdeckung, Vielfalt."""
+def evaluiere(kaeufe, kunden, ranker, n_kunden=10000, k=TOP_N):
+    """Offline-Evaluation mit Zeit-Split: Top-Seller- und Apriori-Baseline gegen das KI-System, je Top 5,
+    mit denselben Kunden, demselben Zeitraum und denselben festen Regeln. Dazu die Trade-off-Kurve über λ."""
     engine = Engine(TEST_CUTOFF, kaeufe, kunden, ranker=ranker)
-    strategien = {"Bestseller (Baseline)": [], "Segment (Naive Bayes)": [], "Item-CF": [],
-                  "Engine (Kandidaten + Ranking + Regeln)": []}
+    ki = f"KI-System (λ = {LAMBDA_STANDARD:g})"
+    namen = ["Top-Seller 30 Tage (Baseline)", "Apriori Unterkategorien (Baseline)", ki]
+    zeilen = {name: [] for name in namen}
+    kurve = {lam: [] for lam in LAMBDAS}
     kand_treffer = kand_gesamt = 0
     for cid, gekauft in stichprobe(engine, kaeufe, n_kunden, 2).items():
         ctx = engine.kontext(cid)
-        gek = list(ctx["gekauft"])
-        df = engine.empfehlen(ctx, "home", k)
+        F = engine.merkmale(ctx)
+        df = engine.bewerten(ctx, "home", F=F)
         kand_treffer += len(gekauft & set(df.index))
         kand_gesamt += len(gekauft)
-        F_cf = engine.merkmale(ctx)["cf"]
-        F_cf[gek] = 0
-        F_cf[0] = 0
-        cf = [int(i) for i in np.argsort(-F_cf)[:k] if F_cf[i] > 0]
-        cf += engine.bestseller(k, ausser=gek + cf)[:k - len(cf)]
-        seg = ctx["_segment_p"].copy()
-        seg[gek] = 0
-        listen = {"Bestseller (Baseline)": engine.bestseller(k, ausser=gek),
-                  "Segment (Naive Bayes)": np.argsort(-seg)[:k].tolist(),
-                  "Item-CF": cf,
-                  "Engine (Kandidaten + Ranking + Regeln)": engine.top(df)}
-        for name, recs in listen.items():
-            hits = [r in gekauft for r in recs]
-            dcg = sum(1 / np.log2(i + 2) for i, h in enumerate(hits) if h)
-            idcg = sum(1 / np.log2(i + 2) for i in range(min(len(gekauft), k)))
-            strategien[name].append((any(hits), sum(hits) / len(gekauft), dcg / idcg, recs,
-                                     len(set(engine.prod_sub[recs].tolist()))))
+
+        def messen(recs):
+            kz = engine.kennzahlen(ctx, recs, F)
+            treffer = [r for r in recs if r in gekauft]
+            return {"hit": bool(treffer), "precision": len(treffer) / k, "erw_db": float(kz["erw_db"].sum()),
+                    "real_db": float(engine.db[treffer].sum()), "n": len(recs), "recs": recs,
+                    "verstoesse": engine.verstoesse(ctx, recs)}
+
+        for lam in LAMBDAS:
+            kurve[lam].append(messen(engine.top(engine.auswaehlen(df, k, lam))))
+        zeilen[namen[0]].append(messen(engine.baseline_topseller(ctx, k)))
+        zeilen[namen[1]].append(messen(engine.baseline_apriori(ctx, k)))
+        zeilen[ki].append(kurve[LAMBDA_STANDARD][-1])
+
+    def zusammenfassen(rows):
+        n_recs = max(sum(r["n"] for r in rows), 1)
+        return {f"Hit-Rate@{k}": float(np.mean([r["hit"] for r in rows])),
+                f"Precision@{k}": float(np.mean([r["precision"] for r in rows])),
+                "Abdeckung": len({p for r in rows for p in r["recs"]}) / (engine.N - 1),
+                "Erw. DB je Warenkorb": float(np.mean([r["erw_db"] for r in rows])),
+                "Real. DB je 1.000 Empf.": sum(r["real_db"] for r in rows) / n_recs * 1000,
+                "Regelverstöße": sum(r["verstoesse"] for r in rows) / n_recs}
+
+    basis = zusammenfassen(zeilen[namen[0]])
     ergebnis = []
-    for name, rows in strategien.items():
-        ergebnis.append({"Strategie": name,
-                         f"Hit-Rate@{k}": float(np.mean([r[0] for r in rows])),
-                         f"Recall@{k}": float(np.mean([r[1] for r in rows])),
-                         f"NDCG@{k}": float(np.mean([r[2] for r in rows])),
-                         "Abdeckung": len({p for r in rows for p in r[3]}) / (engine.N - 1),
-                         "Vielfalt (Unterkat. in Top 10)": float(np.mean([r[4] for r in rows]))})
+    for name in namen:
+        z = zusammenfassen(zeilen[name])
+        z["Uplift erw. DB"] = z["Erw. DB je Warenkorb"] / basis["Erw. DB je Warenkorb"] - 1
+        ergebnis.append({"Strategie": name, **z})
+    ki_z = ergebnis[-1]
+    hit = f"Hit-Rate@{k}"
+    hit_aenderung = ki_z[hit] / basis[hit] - 1 if basis[hit] else 0.0
+    modell = RetourenModell.laden(cache("retouren.json"))
     out = {"stichtag_training": f"{TRAIN_CUTOFF:%d.%m.%Y}", "stichtag_test": f"{TEST_CUTOFF:%d.%m.%Y}",
-           "label_tage": LABEL_TAGE, "kunden": len(strategien["Item-CF"]), "k": k,
-           "kandidaten_recall": kand_treffer / kand_gesamt, "ergebnis": ergebnis}
-    json.dump(out, open(cache("evaluation.json"), "w"), indent=2, ensure_ascii=False)
+           "label_tage": LABEL_TAGE, "kunden": len(zeilen[ki]), "k": k,
+           "lambda_standard": LAMBDA_STANDARD, "lambda_max": LAMBDA_MAX,
+           "kandidaten_recall": kand_treffer / kand_gesamt, "ergebnis": ergebnis,
+           "kurve": [{"lambda": lam, **zusammenfassen(rows)} for lam, rows in kurve.items()],
+           "erfolgskriterium": {"db_uplift": ki_z["Uplift erw. DB"], "hitrate_aenderung": hit_aenderung,
+                                "erfuellt": ki_z["Uplift erw. DB"] >= 0.10 and hit_aenderung >= -0.05},
+           "retourenmodell": modell.g["guete"] if modell else None}
+    json.dump(out, open(cache("evaluation.json"), "w", encoding="utf-8"), indent=2, ensure_ascii=False)
     return out
 
 
@@ -636,12 +931,18 @@ def lade_evaluation():
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")  # λ in der Windows-Konsole
     kaeufe, kunden = lade_kaeufe(), lade_kunden()
     lade_produkte()
+    print("Trainiere Retourenmodell ...")
+    print("  ", trainiere_retourenmodell().g["guete"])
     ranker = trainiere_ranker(kaeufe, kunden)
     for f, w in sorted(zip(FEATURES, ranker.g["w"]), key=lambda x: -abs(x[1])):
         print(f"  {f:18s} {w:+.3f}")
     ev = evaluiere(kaeufe, kunden, ranker)
     print(f"Kandidaten-Recall Test: {ev['kandidaten_recall']:.2%}")
+    pd.set_option("display.width", 200)
     print(pd.DataFrame(ev["ergebnis"]).to_string(index=False))
+    print(pd.DataFrame(ev["kurve"]).to_string(index=False))
+    print("Erfolgskriterium:", ev["erfolgskriterium"])
     Engine(kaeufe=kaeufe, kunden=kunden)  # Produktiv-Artefakte (alle Daten) vorbauen
